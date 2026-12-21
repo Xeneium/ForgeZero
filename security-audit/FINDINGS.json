@@ -1,0 +1,87 @@
+{
+  "assessment_date": "2026-12-21",
+  "scope": "source remediation and offline verification; live Docker and CVE feeds unverified",
+  "verdict": "NOT_SAFE_FOR_PRODUCTION",
+  "findings": [
+    {
+      "id": "FZ-01",
+      "severity": "HIGH",
+      "status": "PARTIALLY_FIXED",
+      "title": "Untrusted Docker build network",
+      "location": "src/forgezero/verification/service_verifier.py",
+      "evidence": "Untrusted Dockerfile/Containerfile variants anywhere in snapshot_dir return SECURITY_BLOCKED when base_image is None; policy/base_image/start_command validated; symlinks/junctions and credential files rejected; runtime parity flags and scrubbed env enforced; probe timeout cleanup handled.",
+      "limitations": "No isolated ephemeral build worker is implemented; live Docker daemon isolation was blocked/unverified inside sandbox; docker/sandbox/Dockerfile pip install lacks --require-hashes.",
+      "priority": "P1"
+    },
+    {
+      "id": "FZ-02",
+      "severity": "MEDIUM",
+      "status": "FIXED",
+      "title": "Unbounded inbound message queues",
+      "location": "src/forgezero/rehearsal/orchestrator.py",
+      "evidence": "Bounded asyncio.Queue(maxsize=64) plus pre-enqueue room/sender/exact-mention validation, non-poisoning deduplication, per-sender sliding-window rate limiting, and fail-closed overflow checks in both _wait_for_operator_spec and _wait_for_handoff.",
+      "limitations": "Platform-level rate limiting on BAND servers is outside application control; queue overflow aborts runs fail-closed.",
+      "priority": "P2"
+    },
+    {
+      "id": "FZ-03",
+      "severity": "HIGH",
+      "status": "FIXED",
+      "title": "Handoff wait does not bind correlation",
+      "location": "src/forgezero/rehearsal/orchestrator.py",
+      "evidence": "Binds run-scoped correlation_id, acknowledged BAND message_id, exact rendered content, sender_id, to_role, handoff_type, task_id, commit_sha (and evidence_refs), consumed handoff_id replay protection, and full envelope equality; operator spec binding enforced for legacy and extended runs.",
+      "limitations": "Does not guarantee platform-wide exactly-once delivery; ProductionAgentRuntime approval callback is a separate path.",
+      "priority": "P1"
+    },
+    {
+      "id": "FZ-04",
+      "severity": "MEDIUM",
+      "status": "FIXED",
+      "title": "Budget reservations omit projected consumption",
+      "location": "src/forgezero/inference/budget.py",
+      "evidence": "Atomically reserves projected requests, input/output tokens, TPM window usage, and estimated cost per reservation_id; dynamically estimates message tokens in _BudgetedModel; retains conservative reservations for failed/unknown/partial usage.",
+      "limitations": "Application-side cost limits activate only when pricing rates are configured, remain list-price estimates, and cannot guarantee a provider-side billing ceiling.",
+      "priority": "P2"
+    },
+    {
+      "id": "FZ-05",
+      "severity": "MEDIUM",
+      "status": "PARTIALLY_FIXED",
+      "title": "Plaintext agent credential storage",
+      "location": "src/forgezero/band/credentials.py",
+      "evidence": "Windows saves and explicit migrations use current-user DPAPI (windows_dpapi_v1) with no silent plaintext fallback; POSIX uses mode 0o600 and rejects group/other permissions; links/junctions and unknown schemes rejected; doctor.py reports storage schemes without secret values.",
+      "limitations": "Existing legacy plaintext records under .forgezero/band/secrets/ were intentionally not auto-migrated; Windows NTFS ACLs were not independently verified; DPAPI does not defend against same-user processes; POSIX lacks an OS keyring backend; exposed BAND user key rotation unconfirmed.",
+      "priority": "P2"
+    },
+    {
+      "id": "FZ-06",
+      "severity": "MEDIUM",
+      "status": "FIXED",
+      "title": "Unbounded Git archive buffering",
+      "location": "src/forgezero/tools/git_ops.py",
+      "evidence": "Replaced buffered capture_output+BytesIO+getmembers with streaming Popen, watchdog timeout, bounded stderr drain, _BoundedArchiveReader, tarfile r| mode, chunked extraction, archive/member/extracted/file-count/free-disk limits, traversal/link/FIFO/dup rejection, and staging-dir cleanup.",
+      "limitations": "Non-archive Git commands still use bounded decoding over capture_output; host OS memory/disk quotas are external.",
+      "priority": "P2"
+    },
+    {
+      "id": "FZ-07",
+      "severity": "MEDIUM",
+      "status": "PARTIALLY_FIXED",
+      "title": "Task context leaves the local machine",
+      "location": "src/forgezero/rehearsal/extended_team.py",
+      "evidence": "Expanded secret-redaction patterns with word-boundary guards, blocked PEM private keys and surviving known secrets outbound, enforced extended-team route allowlist, sanitized legacy operator_text, handoff details, prompts, and repair file_blobs.",
+      "limitations": "Task context is still transmitted to BAND and Groq; pattern-based redaction is incomplete for unknown secret formats or confidential prose.",
+      "priority": "P2"
+    },
+    {
+      "id": "FZ-08",
+      "severity": "MEDIUM",
+      "status": "PARTIALLY_FIXED",
+      "title": "Dependency gate uses a fixed filename list",
+      "location": "src/forgezero/rehearsal/extended_team.py",
+      "evidence": "Expanded ecosystem inventory (15 ecosystems) plus vendored/binary hints and Python AST non-stdlib import check; typed VERIFIED/FAILED/UNKNOWN status bound to commit SHA and manifest SHA-256 hashes; blocks release on UNKNOWN or FAILED.",
+      "limitations": "Finite filename inventory and Python AST inspection cannot discover dynamic imports, subprocess installs, or arbitrary custom formats; no live CVE feed integrated.",
+      "priority": "P2"
+    }
+  ]
+}
