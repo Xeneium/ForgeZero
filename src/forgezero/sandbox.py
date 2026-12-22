@@ -1,6 +1,7 @@
 """Minimal fail-closed Docker sandbox controller for ForgeZero."""
 
 import os
+import re
 import subprocess
 import threading
 import uuid
@@ -25,6 +26,8 @@ _SENSITIVE_ENV_SUBSTRINGS: tuple[str, ...] = (
 )
 
 _READ_CHUNK_BYTES = 4096
+_SAFE_CONTAINER_NAME_RE = re.compile(r"^forgezero-(?:sbx|svc)-[a-zA-Z0-9_-]+$")
+_BLOCKED_RUFF_PREFIXES = ("--config", "--stdin-filename")
 
 
 class SandboxError(RuntimeError):
@@ -105,6 +108,54 @@ def _validate_container_env(env_vars: Mapping[str, str] | None) -> dict[str, str
     return clean
 
 
+_ALLOWED_PYTEST_EXACT_FLAGS = frozenset(
+    {"-q", "-qq", "-v", "-vv", "-s", "-x", "--no-header", "--lf", "--ff", "--disable-warnings"}
+)
+_BLOCKED_PYTEST_PREFIXES = (
+    "-c",
+    "--override-ini",
+    "--rootdir",
+    "-p",
+    "--confcutdir",
+    "--basetemp",
+    "--import-mode",
+)
+_ALLOWED_PYTEST_O_PREFIXES = ("pythonpath=", "cache_dir=")
+
+
+def _validate_pytest_args(args: Sequence[str]) -> None:
+    """Reject untrusted pytest flags while preserving trusted `-o pythonpath=.`."""
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if any(
+            arg == p or arg.startswith(p + "=") or (len(p) == 2 and arg.startswith(p))
+            for p in _BLOCKED_PYTEST_PREFIXES
+        ):
+            raise SandboxPolicyViolationError(f"Blocked pytest option '{arg}'.")
+        if arg == "-o":
+            if idx + 1 >= len(args) or not args[idx + 1].startswith(_ALLOWED_PYTEST_O_PREFIXES):
+                raise SandboxPolicyViolationError("Only allowlisted pytest -o options are allowed.")
+            idx += 2
+            continue
+        if arg.startswith("-o"):
+            val = arg[2:].lstrip("=")
+            if not val.startswith(_ALLOWED_PYTEST_O_PREFIXES):
+                raise SandboxPolicyViolationError(f"Blocked pytest -o option '{arg}'.")
+            idx += 1
+            continue
+        if arg in {"-k", "--tb", "--maxfail", "--color"}:
+            idx += 2
+            continue
+        if arg.startswith(("--tb=", "--maxfail=", "--color=")):
+            idx += 1
+            continue
+        if arg.startswith("-"):
+            if arg not in _ALLOWED_PYTEST_EXACT_FLAGS:
+                raise SandboxPolicyViolationError(f"Unsupported pytest flag '{arg}'.")
+        idx += 1
+
+
 def _build_operation_argv(operation: str, args: Sequence[str], policy: SandboxPolicy) -> list[str]:
     if operation not in policy.allowed_operations:
         raise SandboxPolicyViolationError(f"Operation '{operation}' is not in allowed_operations.")
@@ -116,9 +167,13 @@ def _build_operation_argv(operation: str, args: Sequence[str], policy: SandboxPo
     if operation == "python_version":
         return ["python3", "--version"]
     if operation == "pytest":
+        _validate_pytest_args(args)
         return ["pytest", "--rootdir=/workspace", "-o", "cache_dir=/tmp/pytest_cache", *args]
     if operation == "ruff":
         effective = list(args) if args else ["check", "."]
+        for rarg in effective:
+            if any(rarg == p or rarg.startswith(p + "=") for p in _BLOCKED_RUFF_PREFIXES):
+                raise SandboxPolicyViolationError(f"Blocked ruff option '{rarg}'.")
         subcmd = effective[0]
         has_cache_dir = any(a == "--cache-dir" or a.startswith("--cache-dir=") for a in effective)
         if subcmd in {"check", "format"} and not has_cache_dir:
@@ -198,7 +253,7 @@ class SandboxController:
             f"--network={self.policy.network_mode}",
             "--read-only",
             "--tmpfs",
-            f"/tmp:rw,noexec,nosuid,nodev,size={self.policy.tmpfs_size_mb}m",
+            f"/tmp:rw,noexec,nosuid,nodev,size={self.policy.tmpfs_size_mb}m",  # noqa: S108
             "--user",
             self.policy.user,
             "--cap-drop=ALL",
@@ -213,7 +268,7 @@ class SandboxController:
         ]
 
         base_env = {
-            "HOME": "/tmp",
+            "HOME": "/tmp",  # noqa: S108
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
         }
@@ -225,6 +280,8 @@ class SandboxController:
         return cmd, container_name
 
     def _cleanup_container(self, container_name: str) -> bool:
+        if not _SAFE_CONTAINER_NAME_RE.fullmatch(container_name):
+            return False
         try:
             proc = self._runner(
                 ["docker", "rm", "-f", container_name],

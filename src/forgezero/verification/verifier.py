@@ -122,12 +122,14 @@ def _extract_defects(
                 break
 
         if matched_lines:
-            for mline in matched_lines:
+            shared_excerpt = _excerpt(combined, 1000, extra_secrets)
+            for line_pos, mline in enumerate(matched_lines):
                 if len(defects) >= 10:
                     break
+                defect_id = f"D-{idx:03d}"
                 defects.append(
                     DefectItem(
-                        defect_id=f"D-{idx:03d}",
+                        defect_id=defect_id,
                         severity=(
                             DefectSeverity.HIGH
                             if check.operation == "pytest"
@@ -135,8 +137,12 @@ def _extract_defects(
                         ),
                         source_check=check.operation,
                         criterion_ref=check.operation,
-                        summary=mline[:390],
-                        evidence_excerpt=_excerpt(combined, 2000, extra_secrets),
+                        summary=mline[:300],
+                        evidence_excerpt=(
+                            shared_excerpt
+                            if line_pos == 0
+                            else f"See {defects[-line_pos].defect_id} ({check.operation}) excerpt."
+                        ),
                     )
                 )
                 idx += 1
@@ -148,7 +154,7 @@ def _extract_defects(
                     source_check=check.operation,
                     criterion_ref=check.operation,
                     summary=f"{check.operation} exited with code {check.exit_code}.",
-                    evidence_excerpt=_excerpt(combined, 2000, extra_secrets),
+                    evidence_excerpt=_excerpt(combined, 1000, extra_secrets),
                 )
             )
             idx += 1

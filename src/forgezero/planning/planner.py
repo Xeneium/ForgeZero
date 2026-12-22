@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 from typing import Protocol
 from uuid import uuid4
@@ -29,9 +30,80 @@ ATLAS_PLANNING_SYSTEM_PROMPT = (
     "ATLAS handles only architecture/specification/coordination; "
     "and SENTINEL handles independent verification/testing. "
     "For any software implementation goal, include at least one FORGE implementation task. "
+    "In every task description and acceptance_criteria, state an unambiguous contract: exact "
+    "module_path/file paths, public function/class/endpoint signatures, parameter and return "
+    "types, raised exceptions or HTTP status codes, and edge cases. "
+    "Do NOT invent unstated error-message wording or unstated internal implementation details. "
     "Provide clear, measurable acceptance_criteria for every task and accurate depends_on edges "
     "with zero cycles. Return only the structured plan matching the schema."
 )
+
+
+_WORD_RE = re.compile(r"[a-zA-Z0-9_/-]{3,}")
+
+
+def build_task_spec_excerpt(
+    spec_text: str,
+    *,
+    query_text: str = "",
+    max_chars: int = 8000,
+) -> str:
+    """Return *spec_text* verbatim if compact, else a deterministic heading-scored excerpt."""
+    cleaned = spec_text.strip()
+    if len(cleaned) <= max_chars or max_chars < 200:
+        return cleaned if len(cleaned) <= max_chars else cleaned[: max_chars - 3] + "..."
+
+    sections: list[str] = []
+    current: list[str] = []
+    for line in cleaned.splitlines():
+        if line.lstrip().startswith("#") and current:
+            sections.append("\n".join(current).strip())
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        sections.append("\n".join(current).strip())
+
+    if len(sections) <= 1:
+        head_budget = int(max_chars * 0.7)
+        tail_budget = max_chars - head_budget - 40
+        return (
+            cleaned[:head_budget].rstrip()
+            + "\n\n...[excerpt truncated]...\n\n"
+            + cleaned[-tail_budget:].lstrip()
+        )
+
+    query_tokens = {tok.lower() for tok in _WORD_RE.findall(query_text)}
+    scored: list[tuple[int, int, str]] = []
+    for idx, sec in enumerate(sections):
+        if idx == 0:
+            score = 1_000_000
+        elif query_tokens:
+            sec_tokens = {tok.lower() for tok in _WORD_RE.findall(sec)}
+            score = len(query_tokens & sec_tokens)
+        else:
+            score = 0
+        scored.append((score, idx, sec))
+
+    selected_indices: list[int] = []
+    used = 0
+    for _, idx, sec in sorted(scored, key=lambda item: (-item[0], item[1])):
+        cost = len(sec) + (2 if selected_indices else 0)
+        if not selected_indices and cost > max_chars:
+            return sec[: max_chars - 3] + "..."
+        if used + cost <= max_chars:
+            selected_indices.append(idx)
+            used += cost
+
+    selected_indices.sort()
+    parts: list[str] = []
+    prev_idx = -1
+    for idx in selected_indices:
+        if prev_idx >= 0 and idx > prev_idx + 1:
+            parts.append("...[sections omitted]...")
+        parts.append(sections[idx])
+        prev_idx = idx
+    return "\n\n".join(parts)
 
 
 class PlanningError(RuntimeError):
@@ -97,6 +169,7 @@ class AtlasPlanner:
         plan_id: str,
         goal: str,
         max_tasks: int | None = None,
+        repo_map: str | None = None,
         extra_secrets: Iterable[str] = (),
     ) -> tuple[TaskPlan, InferenceResult[TaskPlanDraft]]:
         """Generate and validate a TaskPlan for the given software specification."""
@@ -113,10 +186,13 @@ class AtlasPlanner:
             if effective_max is not None
             else ""
         )
+        repo_section = (
+            f"\nRepository Map:\n{repo_map.strip()}\n" if repo_map and repo_map.strip() else ""
+        )
         prompt = (
             "Create a dependency-ordered engineering plan for the following software "
-            f"specification. Keep tasks concise, actionable, and verifiable.\n{limit_line}\n"
-            f"Specification:\n{cleaned_goal}"
+            f"specification. Keep tasks concise, actionable, and verifiable.\n{limit_line}"
+            f"{repo_section}\nSpecification:\n{cleaned_goal}"
         )
         secrets_tuple = tuple(extra_secrets)
         try:

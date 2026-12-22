@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from forgezero.paths import resolve_workspace_path
 from forgezero.rehearsal.models import RehearsalConfig
+from forgezero.sandbox import _clean_host_env
 from forgezero.sandbox_policy import SandboxPolicy
 
 _SAFE_CONTAINER_RE = re.compile(r"^forgezero-(?:sbx|svc)-[a-zA-Z0-9_-]+$")
@@ -40,6 +41,7 @@ class FactoryLimitsProfile(BaseModel):
 
     # Inference & team caps
     max_concurrency: Literal[1] = 1
+    tpm_limit: int | None = Field(default=None, ge=1_000, le=1_000_000)
     max_total_groq_requests: int = Field(default=30, ge=5, le=60)
     max_total_tokens: int = Field(default=80_000, ge=1_000, le=150_000)
     max_run_seconds: float = Field(default=480.0, ge=30.0, le=600.0)
@@ -51,12 +53,21 @@ class FactoryLimitsProfile(BaseModel):
     # Workspace & artifact caps
     max_log_bytes: int = Field(default=2_000_000, ge=10_000, le=20_000_000)
     max_release_bytes: int = Field(default=5_000_000, ge=10_000, le=50_000_000)
+    max_service_latency_seconds: float = Field(default=1.0, gt=0.0, le=5.0)
     max_temp_runs_retained: int = Field(default=10, ge=1, le=50)
 
 
 def default_rehearsal_limits() -> FactoryLimitsProfile:
     """Return the default balanced limits profile for live rehearsals."""
     return FactoryLimitsProfile()
+
+
+def free_tier_limits() -> FactoryLimitsProfile:
+    """Return a limits profile tuned for Groq Free Plan (~8K TPM pacing headroom)."""
+    return FactoryLimitsProfile(
+        tpm_limit=7200,
+        max_run_seconds=600.0,
+    )
 
 
 def strict_ci_limits() -> FactoryLimitsProfile:
@@ -144,42 +155,57 @@ def validate_against_rehearsal_config(
 def list_forgezero_containers(
     *,
     prefix: str = "forgezero-sbx-",
+    prefixes: tuple[str, ...] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
 ) -> list[str]:
-    """Read-only listing of Docker containers strictly matching *prefix*."""
-    if not (prefix.startswith("forgezero-sbx-") or prefix.startswith("forgezero-svc-")):
-        raise LimitsViolationError(
-            "Container prefix must start with 'forgezero-sbx-' or 'forgezero-svc-'."
-        )
-    try:
-        proc = runner(
-            ["docker", "ps", "-a", "--filter", f"name={prefix}", "--format", "{{.Names}}"],
-            capture_output=True,
-            timeout=5.0,
-            shell=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if proc.returncode != 0:
-        return []
-    names = [
-        line.strip()
-        for line in (proc.stdout or b"").decode("utf-8", errors="replace").splitlines()
-        if line.strip()
-    ]
-    return [n for n in names if _SAFE_CONTAINER_RE.fullmatch(n) and n.startswith(prefix)]
+    """Read-only listing of Docker containers strictly matching *prefix* or *prefixes*."""
+    target_prefixes = prefixes if prefixes is not None else (prefix,)
+    for item in target_prefixes:
+        if not (item.startswith("forgezero-sbx-") or item.startswith("forgezero-svc-")):
+            raise LimitsViolationError(
+                "Container prefix must start with 'forgezero-sbx-' or 'forgezero-svc-'."
+            )
+    seen: set[str] = set()
+    matched: list[str] = []
+    safe_env = _clean_host_env()
+    for item in target_prefixes:
+        try:
+            proc = runner(
+                ["docker", "ps", "-a", "--filter", f"name={item}", "--format", "{{.Names}}"],
+                capture_output=True,
+                timeout=5.0,
+                shell=False,
+                env=safe_env,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode != 0:
+            continue
+        for line in (proc.stdout or b"").decode("utf-8", errors="replace").splitlines():
+            name = line.strip()
+            if (
+                name
+                and name not in seen
+                and _SAFE_CONTAINER_RE.fullmatch(name)
+                and name.startswith(item)
+            ):
+                seen.add(name)
+                matched.append(name)
+    return matched
 
 
 def cleanup_orphan_forgezero_containers(
     *,
     prefix: str = "forgezero-sbx-",
+    prefixes: tuple[str, ...] | None = None,
     dry_run: bool = True,
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
 ) -> dict[str, object]:
-    """Inspect (or remove when dry_run=False) strictly forgezero-sbx-* orphan containers."""
-    matched = list_forgezero_containers(prefix=prefix, runner=runner)
+    """Inspect (or remove when dry_run=False) strictly forgezero-sbx-*/svc-* orphan containers."""
+    matched = list_forgezero_containers(prefix=prefix, prefixes=prefixes, runner=runner)
     removed: list[str] = []
     errors: list[str] = []
+    safe_env = _clean_host_env()
     if not dry_run:
         for name in matched:
             if not _SAFE_CONTAINER_RE.fullmatch(name):
@@ -190,6 +216,7 @@ def cleanup_orphan_forgezero_containers(
                     capture_output=True,
                     timeout=5.0,
                     shell=False,
+                    env=safe_env,
                 )
                 if proc.returncode == 0:
                     removed.append(name)

@@ -320,3 +320,31 @@ def test_sandbox_default_and_no_push_or_upload_code_in_submission_modules() -> N
         text = file_path.read_text(encoding="utf-8").lower()
         for snippet in forbidden_snippets:
             assert snippet not in text, f"Forbidden action {snippet!r} found in {file_path}"
+
+
+def test_official_runner_reserves_recent_rooms_and_blocks_probe_legacy_ids(
+    tmp_path: Path,
+) -> None:
+    mod = _load_script_module(
+        "scripts/submission/run_official_challenge.py", "run_official_challenge_reserved"
+    )
+    spec_dir = tmp_path / "specs"
+    spec_dir.mkdir()
+    (spec_dir / "stage-1.md").write_text("# Stage 1\nBuild app.\n", encoding="utf-8")
+    for bad_room in (
+        "ForgeZero Diagnostic",
+        "ForgeZero Factory",
+        "ForgeZero Rehearsal",
+        "ForgeZero readiness rehearsal 20261221",
+        "ForgeZero Rehearsal Phase D",
+        *(f"ForgeZero Rehearsal Live {n:02d}" for n in range(2, 21)),
+    ):
+        errs = mod.validate_official_challenge_gate(
+            workspace_root=tmp_path,
+            confirm_official_challenge=True,
+            spec_dir=spec_dir,
+            fresh_room_name=bad_room,
+            result_repo_dir=tmp_path / "fresh_repo",
+        )
+        assert any("reused" in e.lower() for e in errs), f"Room not reserved: {bad_room}"
+    assert len(mod.FORBIDDEN_AGENT_IDS) == 5

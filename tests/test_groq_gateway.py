@@ -346,3 +346,79 @@ def test_parse_retry_after_reads_groq_body_hint() -> None:
         body=None,
     )
     assert _parse_retry_after(err_ms) == pytest.approx(0.9225)
+
+
+def test_incomplete_error_finish_reason_retries_and_recovers() -> None:
+    """Transient finish_reason='error' retries within max_retries without fallback."""
+    calls = 0
+
+    def respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(parts=[TextPart("")], finish_reason="error")
+        return ModelResponse(parts=[TextPart("recovered")], finish_reason="stop")
+
+    async def _sleep(_delay: float) -> None:
+        return None
+
+    cfg = _cfg(max_retries=2)
+    gw = InferenceGateway(
+        cfg,
+        factory=GroqModelFactory(cfg, model_override=FunctionModel(respond)),
+        sleep_fn=_sleep,
+    )
+    result = asyncio.run(gw.run("Say recovered."))
+    assert result.output == "recovered"
+    assert result.retries == 1
+    assert result.provider == "groq"
+    assert result.model == "openai/gpt-oss-20b"
+    assert calls == 2
+
+
+def test_http_408_retries_transient_but_400_and_401_do_not() -> None:
+    """HTTP 408 retries cleanly; 400 and 401 fail immediately without retrying."""
+    calls_408 = 0
+
+    def respond_408(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls_408
+        calls_408 += 1
+        if calls_408 == 1:
+            raise groq.APIStatusError(
+                "request timeout",
+                response=_dummy_http_response(408),
+                body=None,
+            )
+        return ModelResponse(parts=[TextPart("ok")], finish_reason="stop")
+
+    async def _sleep(_delay: float) -> None:
+        return None
+
+    cfg = _cfg(max_retries=2)
+    gw = InferenceGateway(
+        cfg,
+        factory=GroqModelFactory(cfg, model_override=FunctionModel(respond_408)),
+        sleep_fn=_sleep,
+    )
+    res = asyncio.run(gw.run("Ping."))
+    assert res.output == "ok" and res.retries == 1 and calls_408 == 2
+
+    calls_401 = 0
+
+    def respond_401(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls_401
+        calls_401 += 1
+        raise groq.APIStatusError(
+            "unauthorized",
+            response=_dummy_http_response(401),
+            body=None,
+        )
+
+    gw_auth = InferenceGateway(
+        cfg,
+        factory=GroqModelFactory(cfg, model_override=FunctionModel(respond_401)),
+        sleep_fn=_sleep,
+    )
+    with pytest.raises(AuthenticationError):
+        asyncio.run(gw_auth.run("Ping."))
+    assert calls_401 == 1

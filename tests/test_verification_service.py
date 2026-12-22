@@ -237,3 +237,102 @@ def test_check_offline_html_and_http_service_ast_profile() -> None:
             "    url = 'https://example.com/data'\n    assert url\n",
             verification_profile="http_service",
         )
+
+
+def test_service_probe_blocks_userinfo_backslash_and_trailing_dot_env(tmp_path: Path) -> None:
+    """Reject userinfo bypasses, backslashes, control chars, redirects, and .env. traps."""
+    from forgezero.verification.service_verifier import _build_probe_python_snippet
+
+    for bad_url in (
+        "http://127.0.0.1@evil.example:8000/",
+        "http://" + "user" + ":" + "pass" + "@127.0.0.1:8000/",
+        "http://127.0.0.1:8000/a\\b",
+        "http://127.0.0.1:8000/a\r\nb",
+    ):
+        with pytest.raises(ValidationError):
+            ServiceProbeSpec(url=bad_url)
+
+    snippet = _build_probe_python_snippet(ServiceProbeSpec(url="http://127.0.0.1:8000/health"))
+    assert "_NoRedirect" in snippet
+
+    snap = tmp_path / "snap_sec"
+    snap.mkdir()
+    (snap / "server.py").write_text("print('ok')\n", encoding="utf-8")
+    (snap / "app.secrets.json").write_text("{}", encoding="utf-8")
+    res = ServiceContainerVerifier(policy=SandboxPolicy(allow_execution=True)).verify_service(
+        run_id="svc-sec-01",
+        snapshot_dir=snap,
+        probes=[ServiceProbeSpec(url="http://127.0.0.1:8000/health")],
+        startup_wait_seconds=0.0,
+    )
+    assert res.status == "SECURITY_BLOCKED"
+    assert res.approved is False
+
+
+def test_audit_candidate_dockerfile_and_opt_in_build(tmp_path: Path) -> None:
+    """Safe non-root pinned Dockerfile builds offline with cleanup; unsafe ones block."""
+    from forgezero.verification.service_verifier import audit_candidate_dockerfile
+
+    safe_df = (
+        "FROM python:3.13-slim@sha256:" + "a" * 64 + "\n"
+        "RUN useradd --uid 65532 sandbox\n"
+        "COPY app.py /app/app.py\n"
+        "USER 65532:65532\n"
+        'CMD ["python", "/app/app.py"]\n'
+    )
+    ok_audit = audit_candidate_dockerfile(safe_df)
+    assert ok_audit.passed is True and ok_audit.final_user == "65532:65532"
+
+    for label, bad_df in (
+        ("privileged", safe_df + "RUN echo --privileged\n"),
+        ("remote_add", "FROM python:3.13-slim\nADD https://example.com/x /x\nUSER 65532\n"),
+        ("pipe_sh", "FROM python:3.13-slim\nRUN curl https://x | sh\nUSER 65532\n"),
+        ("secret_env", "FROM python:3.13-slim\nENV GROQ_API_KEY=bad\nUSER 65532\n"),
+        ("copy_env", "FROM python:3.13-slim\nCOPY .env /app/.env\nUSER 65532\n"),
+        ("root_final", "FROM python:3.13-slim\nUSER root\n"),
+        ("sock_vol", "FROM python:3.13-slim\nVOLUME /var/run/docker.sock\nUSER 65532\n"),
+    ):
+        res = audit_candidate_dockerfile(bad_df)
+        assert res.passed is False, f"Expected audit failure for {label}"
+
+    snap = tmp_path / "snap_df"
+    snap.mkdir()
+    (snap / "Dockerfile").write_text(safe_df, encoding="utf-8")
+    (snap / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    seen: list[list[str]] = []
+
+    def fake_runner(argv: list[str], **_kwargs) -> subprocess.CompletedProcess[bytes]:
+        seen.append(argv)
+        if argv[:2] == ["docker", "exec"]:
+            payload = {
+                "status": 200,
+                "times_ms": [2.0, 4.0],
+                "body": "<!doctype html><html><body>ok</body></html>",
+            }
+            return subprocess.CompletedProcess(argv, 0, json.dumps(payload).encode("utf-8"), b"")
+        return subprocess.CompletedProcess(argv, 0, b"ok\n", b"")
+
+    verifier = ServiceContainerVerifier(
+        policy=SandboxPolicy(allow_execution=True),
+        runner=fake_runner,
+    )
+    # Default False still blocks candidate Dockerfile
+    blocked = verifier.verify_service(
+        run_id="svc-df-def",
+        snapshot_dir=snap,
+        probes=[ServiceProbeSpec(url="http://127.0.0.1:8000/", check_html=True)],
+        startup_wait_seconds=0.0,
+    )
+    assert blocked.status == "SECURITY_BLOCKED" and seen == []
+
+    passed = verifier.verify_service(
+        run_id="svc-df-ok",
+        snapshot_dir=snap,
+        probes=[ServiceProbeSpec(url="http://127.0.0.1:8000/", check_html=True)],
+        startup_wait_seconds=0.0,
+        allow_audited_dockerfile=True,
+    )
+    assert passed.status == "PASSED" and passed.approved is True
+    assert any(cmd[:3] == ["docker", "build", "--pull=false"] for cmd in seen)
+    assert any(cmd[:3] == ["docker", "rm", "-f"] for cmd in seen)
+    assert any(cmd[:3] == ["docker", "rmi", "-f"] for cmd in seen)

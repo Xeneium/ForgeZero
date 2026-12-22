@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import tarfile
 from pathlib import Path
 
 import pytest
 
-from forgezero.release import ReleasePackager, ReleaseSecurityError, verify_release_bundle
+from forgezero.release import (
+    ReleasePackager,
+    ReleaseSecurityError,
+    build_deterministic_tar_gz,
+    verify_release_bundle,
+)
 from forgezero.sandbox import SandboxController, SandboxExecutionResult
 from forgezero.sandbox_policy import SandboxPolicy
 from forgezero.tools.git_ops import GitTools
@@ -121,3 +127,16 @@ def test_release_packager_clean_room_fails_on_timeout_or_cleanup_false(tmp_path:
     )
     assert manifest.clean_room_status == "FAILED"
     assert manifest.cleanup_ok is False
+
+
+def test_deterministic_tar_preserves_shebang_mode_only(tmp_path: Path) -> None:
+    src = tmp_path / "pkg"
+    src.mkdir()
+    (src / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    (src / "run.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    archive = tmp_path / "out.tar.gz"
+    build_deterministic_tar_gz(src, archive)
+    with tarfile.open(archive, "r:gz") as tf:
+        modes = {m.name: m.mode for m in tf.getmembers()}
+    assert modes["app.py"] == 0o644
+    assert modes["run.sh"] == 0o755

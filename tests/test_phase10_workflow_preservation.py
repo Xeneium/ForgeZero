@@ -132,5 +132,6 @@ def test_rehearsal_cli_flags_preserved() -> None:
         "--room-name",
         "--keep-workspace",
         "--dotenv",
+        "--log-jsonl",
     ):
         assert flag in help_text

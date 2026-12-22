@@ -20,6 +20,7 @@ from forgezero.agents.team import TeamProvisioner
 from forgezero.band.config import load_band_config
 from forgezero.band.credentials import CredentialStore
 from forgezero.band.transport import BandAgentTransport
+from forgezero.inference.budget import GROQ_GPT_OSS_20B_ESTIMATE_PRICING
 from forgezero.inference.config import GroqInferenceConfig, load_inference_config
 from forgezero.inference.gateway import InferenceGateway
 from forgezero.paths import WorkspaceBoundaryError, resolve_workspace_path
@@ -34,13 +35,30 @@ from forgezero.stages.runner import (
     discover_stage_specs,
     validate_harness_command,
 )
+from forgezero.tools.repo_map import default_tpm_safe_tool_caps
 
 RESERVED_ROOM_NAMES: frozenset[str] = frozenset(
     {
         "forgezero diagnostic",
         "forgezero factory",
+        "forgezero readiness rehearsal 20261221",
         "forgezero rehearsal",
         "forgezero rehearsal 2",
+        "forgezero rehearsal phase d",
+        *(f"forgezero rehearsal live {n:02d}" for n in range(2, 100)),
+        "forgezero official exposure 2026",
+        "forgezero official exposure 2026a",
+        *(f"forgezero official exposure 2026 r{n}" for n in range(2, 10)),
+    }
+)
+
+FORBIDDEN_AGENT_IDS: frozenset[str] = frozenset(
+    {
+        "71ae2063-0d3f-47a7-b606-61829a3845cf",  # forgezero_probe_sender
+        "a2660cc6-17e3-4551-8f00-7a1f596953da",  # forgezero_probe_responder
+        "ab83d48a-5db6-4a34-8161-b29c0e42d01f",  # legacy ATLAS
+        "c2c4aed9-63e1-4a14-98da-8242a7a2e0a0",  # legacy FORGE
+        "7bd3630f-2452-4077-a704-04c82d9373c9",  # legacy SENTINEL
     }
 )
 
@@ -192,9 +210,9 @@ async def _execute_official_stages(
         provider=base_groq.provider,
         model=base_groq.model,
         api_base_url=base_groq.api_base_url,
-        request_timeout_seconds=max(base_groq.request_timeout_seconds, 45.0),
+        request_timeout_seconds=max(base_groq.request_timeout_seconds, 90.0),
         max_concurrency=1,
-        max_retries=3,
+        max_retries=2,
         max_requests_per_run=max_requests,
         max_tokens_per_run=max_tokens,
         max_output_tokens=2048,
@@ -210,6 +228,10 @@ async def _execute_official_stages(
         rec = store.load_agent_credential(specs[role].agent_name)
         if rec is None:
             raise SystemExit(f"Missing local BAND credential for {specs[role].agent_name!r}.")
+        if getattr(rec, "agent_id", None) in FORBIDDEN_AGENT_IDS:
+            raise SystemExit(
+                f"BLOCKED: Forbidden diagnostic/legacy agent UUID loaded for {role.value}."
+            )
         creds[role] = rec
 
     prov = TeamProvisioner(band_cfg, store, specs)
@@ -217,7 +239,8 @@ async def _execute_official_stages(
         room_name=fresh_room_name, allow_create=True, require_fresh=True
     )
 
-    assert band_cfg.user_api_key is not None
+    if band_cfg.user_api_key is None:
+        raise RuntimeError("Missing required BAND_USER_API_KEY.")
     human_client = AsyncRestClient(
         api_key=band_cfg.user_api_key.get_secret_value(),
         base_url=band_cfg.rest_url,
@@ -229,7 +252,7 @@ async def _execute_official_stages(
     finally:
         await aclose_rest_client(human_client)
 
-    gateway = InferenceGateway(groq_cfg)
+    gateway = InferenceGateway(groq_cfg, use_prompted_output=True)
     sandbox_ctrl = SandboxController(
         root,
         policy=SandboxPolicy(allow_execution=True, image=docker_image, timeout_seconds=30.0),
@@ -271,7 +294,8 @@ async def _execute_official_stages(
 
     async def execute_stage(stage: StageSpec, base_sha, repo_path, _regressions):
         stage_run_id = f"{run_id[:37]}-s{stage.stage_number}"
-        assert stage.spec_text is not None
+        if stage.spec_text is None:
+            raise RuntimeError(f"Missing spec_text for stage {stage.stage_name}.")
         stage_config = RehearsalConfig(
             run_id=stage_run_id,
             spec_text=stage.spec_text,
@@ -303,6 +327,10 @@ async def _execute_official_stages(
             allow_test_transport=False,
             execution_mode="real_docker",
             keep_workspace=True,
+            tpm_limit=7200,
+            pricing_config=GROQ_GPT_OSS_20B_ESTIMATE_PRICING,
+            use_repo_map=True,
+            tool_caps=default_tpm_safe_tool_caps(),
             result_repo_dir=repo_path,
             base_commit_sha=base_sha,
         )
@@ -514,7 +542,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    assert spec_dir is not None and result_repo_dir is not None and args.fresh_room_name is not None
+    if spec_dir is None or result_repo_dir is None or args.fresh_room_name is None:
+        raise RuntimeError("Validated official challenge arguments unexpectedly missing.")
     try:
         return asyncio.run(
             _execute_official_stages(

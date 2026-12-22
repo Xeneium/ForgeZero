@@ -6,6 +6,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
+import uuid
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
@@ -13,8 +17,11 @@ from typing import Literal
 from forgezero.agents.mandates import RoleMandate
 from forgezero.agents.roles import AgentRole
 from forgezero.inference.budget import PricingConfig
+from forgezero.paths import resolve_workspace_path
+from forgezero.sandbox import _clean_host_env
 from forgezero.submission.models import (
     STAGE_NAME_RE,
+    FreshCloneAuditResult,
     MandateAuditResult,
     RequirementStatus,
     RoomExportCheck,
@@ -37,7 +44,7 @@ UNRESOLVED_ELIGIBILITY_QUESTIONS: tuple[str, ...] = (
     "Containerization requirement scope (factory vs generated stage apps).",
     "Permitted pre-built scaffolding and generic mandate templates before evaluated runs.",
     "Final confirmation of submission form fields, URL, and deadline "
-    "(provisional: 2026-12-21T17:00:00Z).",
+    "(provisional 1-day extension: 2026-12-22T17:00:00Z — confirm on event hub).",
 )
 
 _PROHIBITED_PROVIDER_TERMS: tuple[str, ...] = (
@@ -63,10 +70,26 @@ _LEAK_SUBSTRINGS: tuple[str, ...] = (
     "C:\\",
     "C:/",
     "forgezero-handoff",
+    "exposure",
+    "stage-1",
 )
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("groq_key", re.compile(r"gsk_[A-Za-z0-9_-]{12,}")),
+    ("openai_or_anthropic_key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}")),
+    (
+        "github_token",
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"),
+    ),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("hf_token", re.compile(r"\bhf_[A-Za-z0-9]{30,}")),
+    ("private_key_header", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
+    (
+        "jwt_token",
+        re.compile(r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
+    ),
     ("bearer_token", re.compile(r"Bearer\s+[A-Za-z0-9._-]{12,}", re.IGNORECASE)),
     (
         "api_key_assignment",
@@ -83,6 +106,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "url_token",
         re.compile(r"[?&](?:token|key|api_key|access_token)=[^&\s\"']+", re.IGNORECASE),
     ),
+    ("url_basic_auth", re.compile(r"https?://[^/\s:@]+:[^/\s:@]+@")),
 )
 
 _LOCAL_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -101,11 +125,30 @@ _FORBIDDEN_FILE_NAMES: frozenset[str] = frozenset({".env", ".forgezero", ".venv"
 
 _FORBIDDEN_SUFFIXES: tuple[str, ...] = (
     ".secret.json",
+    ".secrets.json",
     ".pem",
     ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".kdbx",
+    ".dpapi",
+    ".ovpn",
     ".db",
     ".sqlite",
     ".sqlite3",
+)
+
+_FORBIDDEN_EXACT_LOWER: frozenset[str] = frozenset(
+    {
+        "id_rsa",
+        "id_ed25519",
+        "credentials.json",
+        ".netrc",
+        ".pypirc",
+        ".npmrc",
+        "serviceaccountkey.json",
+    }
 )
 
 _GENERIC_PUBLIC_ROLE_BODIES: dict[AgentRole, str] = {
@@ -201,6 +244,27 @@ def render_generic_mandate_file(
     )
 
 
+def load_official_vocabulary_terms(workspace_root: Path) -> tuple[str, ...]:
+    """Load prohibited mandate terms from official challenge vocabulary.json if present."""
+    vocab_path = (
+        workspace_root.resolve()
+        / ".forgezero"
+        / "challenge"
+        / "challenges"
+        / "exposure"
+        / "vocabulary.json"
+    )
+    if not vocab_path.is_file():
+        return ()
+    try:
+        raw = json.loads(vocab_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ()
+    if not isinstance(raw, list):
+        return ()
+    return tuple(str(item).strip() for item in raw if isinstance(item, str) and item.strip())
+
+
 def audit_mandate_text(
     role: str,
     filename: str,
@@ -247,6 +311,7 @@ def validate_room_json(
     room_json_path: Path | None,
     *,
     confirm_desktop_export: bool = False,
+    forbidden_agent_ids: Iterable[str] = (),
     extra_secrets: tuple[str, ...] = (),
 ) -> RoomExportCheck:
     """Validate a BAND Desktop room.json export without accepting SDK transcripts."""
@@ -343,6 +408,22 @@ def validate_room_json(
             if sender is not None and str(sender).strip():
                 senders.add(str(sender).strip())
 
+    forbidden_set = {fid.strip() for fid in forbidden_agent_ids if fid and fid.strip()}
+    forbidden_found = sorted(fid for fid in forbidden_set if fid in raw_text)
+    if forbidden_found:
+        return RoomExportCheck(
+            present=True,
+            source_declared=source_str,
+            is_verified_desktop_export=False,
+            message_count=len(messages),
+            distinct_senders=len(senders),
+            contains_forbidden_agent_ids=forbidden_found,
+            status=RequirementStatus.INVALID,
+            notes=[
+                "Forbidden diagnostic probe or legacy duplicate agent ID(s) detected in room.json."
+            ],
+        )
+
     notes: list[str] = []
     if len(senders) < 3:
         notes.append(f"Observed {len(senders)} distinct senders; expected >= 3 agents.")
@@ -382,6 +463,8 @@ def aggregate_usage_export(
     total_elapsed = 0.0
     all_complete = bool(report_paths)
     total_tokens_acc = 0
+    measured_tokens_acc = 0
+    has_any_measured_tokens = False
     total_in_acc = 0
     total_out_acc = 0
     all_split_complete = bool(report_paths)
@@ -412,6 +495,9 @@ def aggregate_usage_export(
         )
         total_requests += req
         total_elapsed += elapsed
+        if tot_tok is not None:
+            measured_tokens_acc += int(tot_tok)
+            has_any_measured_tokens = True
         if complete and tot_tok is not None:
             total_tokens_acc += int(tot_tok)
         else:
@@ -434,7 +520,8 @@ def aggregate_usage_export(
             )
 
     note = pricing_note or (
-        "actual_billed_usd is null; estimated_list_price_usd uses published Groq list rates "
+        "estimate_not_billed_invoice — verify current Groq console pricing; "
+        "actual_billed_usd is null and estimated_list_price_usd uses published Groq list rates "
         "only when complete input/output splits and PricingConfig are supplied."
     )
     return UsageExport(
@@ -442,6 +529,9 @@ def aggregate_usage_export(
         runs=runs,
         total_requests=total_requests,
         total_tokens=total_tokens_acc if all_complete else None,
+        measured_tokens_lower_bound=(
+            measured_tokens_acc if (not all_complete and has_any_measured_tokens) else None
+        ),
         usage_complete=all_complete,
         total_elapsed_seconds=round(total_elapsed, 3),
         estimated_cost_usd=None,
@@ -453,9 +543,13 @@ def aggregate_usage_export(
 
 
 def _is_forbidden_relpath(rel_parts: tuple[str, ...]) -> bool:
-    for part in rel_parts:
-        lower = part.lower()
-        if lower in _FORBIDDEN_FILE_NAMES:
+    lower_parts = [part.lower() for part in rel_parts]
+    for idx, lower in enumerate(lower_parts):
+        if lower in _FORBIDDEN_FILE_NAMES or lower in _FORBIDDEN_EXACT_LOWER:
+            return True
+        if lower.startswith("id_rsa") or lower.startswith("id_ed25519"):
+            return True
+        if lower == "config.json" and idx > 0 and lower_parts[idx - 1] == ".docker":
             return True
         if lower.startswith(".env.") and lower != ".env.example":
             return True
@@ -471,11 +565,13 @@ def _is_forbidden_relpath(rel_parts: tuple[str, ...]) -> bool:
 def scan_directory_for_secrets_and_pii(
     target_dir: Path,
     extra_secrets: tuple[str, ...] = (),
+    allowed_public_handles: Iterable[str] = (),
 ) -> list[SecretAndPiiFinding]:
     """Scan *target_dir* for forbidden files, credentials, local paths, and username leaks."""
     root = target_dir.resolve(strict=True)
     findings: list[SecretAndPiiFinding] = []
     known = tuple(s for s in extra_secrets if s and len(s) >= 6)
+    allowed_handles = tuple(h.strip() for h in allowed_public_handles if h and h.strip())
 
     for current_root, dir_names, file_names in os.walk(root):
         current_path = Path(current_root)
@@ -563,8 +659,11 @@ def scan_directory_for_secrets_and_pii(
                                 redacted_hint=f"local_path:{label}",
                             )
                         )
+                scrubbed_for_user = line
+                for handle in allowed_handles:
+                    scrubbed_for_user = scrubbed_for_user.replace(handle, "")
                 for label, pattern in _USERNAME_PATTERNS:
-                    if pattern.search(line):
+                    if pattern.search(scrubbed_for_user):
                         findings.append(
                             SecretAndPiiFinding(
                                 file_relpath=rel_posix,
@@ -650,3 +749,89 @@ def validate_stage_dirs(submission_root: Path) -> list[StageArtifactStatus]:
             )
         )
     return results
+
+
+def verify_fresh_clone_bundle(
+    bundle_dir: Path,
+    *,
+    workspace_root: Path,
+    harness_dir: Path | None = None,
+    tmp_parent: Path | None = None,
+    run_harness_check: bool = False,
+    extra_secrets: tuple[str, ...] = (),
+    allowed_public_handles: Iterable[str] = (),
+) -> FreshCloneAuditResult:
+    """Copy *bundle_dir* into a disposable temp dir and verify layout, security, and harness."""
+    root = workspace_root.resolve(strict=True)
+    src = resolve_workspace_path(bundle_dir, root)
+    if not src.is_dir():
+        return FreshCloneAuditResult(
+            passed=False,
+            checked_dir_temp=False,
+            files_verified=0,
+            security_findings_count=0,
+            harness_check_status="SKIPPED_NO_HARNESS",
+            notes=[f"Bundle directory missing: {bundle_dir}"],
+        )
+
+    parent = (
+        resolve_workspace_path(tmp_parent, root)
+        if tmp_parent is not None
+        else resolve_workspace_path(".forgezero/tmp", root)
+    )
+    parent.mkdir(parents=True, exist_ok=True)
+    clone_dir = resolve_workspace_path(f"fresh_clone_{uuid.uuid4().hex[:10]}", parent)
+    notes: list[str] = []
+    harness_status: Literal["PASSED", "FAILED", "SKIPPED_NO_HARNESS"] = "SKIPPED_NO_HARNESS"
+    try:
+        shutil.copytree(src, clone_dir, symlinks=False)
+        required_files = ("README.md", "FACTORY.md", "usage.json")
+        missing_req = [rel for rel in required_files if not (clone_dir / rel).is_file()]
+        if missing_req:
+            notes.append(f"Missing required files: {missing_req}")
+        mandates_dir = clone_dir / "mandates"
+        if not mandates_dir.is_dir() or not list(mandates_dir.glob("*.md")):
+            missing_req.append("mandates/*.md")
+            notes.append("Missing mandates/*.md files.")
+        if not (clone_dir / "LICENSE").is_file():
+            notes.append("LICENSE file not present in bundle.")
+
+        findings = scan_directory_for_secrets_and_pii(
+            clone_dir,
+            extra_secrets=extra_secrets,
+            allowed_public_handles=allowed_public_handles,
+        )
+        file_count = sum(1 for p in clone_dir.rglob("*") if p.is_file())
+
+        if run_harness_check and harness_dir is not None:
+            resolved_harness = resolve_workspace_path(harness_dir, root)
+            if (resolved_harness / "harness").is_dir():
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "harness", "check", "--repo", str(clone_dir)],
+                        cwd=resolved_harness,
+                        capture_output=True,
+                        timeout=60.0,
+                        shell=False,
+                        env=_clean_host_env(),
+                    )
+                    harness_status = "PASSED" if proc.returncode == 0 else "FAILED"
+                    if proc.returncode != 0:
+                        notes.append(f"harness check failed with exit={proc.returncode}")
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    harness_status = "FAILED"
+                    notes.append(f"harness check error: {type(exc).__name__}")
+            else:
+                notes.append("harness/ directory not found; skipped harness check.")
+
+        passed = (not missing_req) and (not findings) and (harness_status != "FAILED")
+        return FreshCloneAuditResult(
+            passed=passed,
+            checked_dir_temp=True,
+            files_verified=file_count,
+            security_findings_count=len(findings),
+            harness_check_status=harness_status,
+            notes=notes,
+        )
+    finally:
+        shutil.rmtree(clone_dir, ignore_errors=True)

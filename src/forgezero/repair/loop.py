@@ -281,7 +281,8 @@ class SelfHealingLoop:
                 self._save(run)
                 return run
 
-            assert report is not None
+            if report is None:
+                raise RuntimeError("Missing defect report after verification rejection.")
             if self.tracker is not None and self.task.status == TaskStatus.SUBMITTED:
                 self.tracker.record_verification(
                     self.task.task_id,
@@ -527,7 +528,8 @@ class SelfHealingLoop:
                     return run
 
                 # Rejected (acceptance or regression failure)
-                assert combined_report is not None
+                if combined_report is None:
+                    raise RuntimeError("Missing defect report after verification rejection.")
                 sig = _defect_signature(combined_report)
                 prev_sigs = [
                     a.defect_signature for a in run.attempts[:-1] if a.defect_signature is not None

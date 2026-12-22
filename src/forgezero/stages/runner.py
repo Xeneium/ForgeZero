@@ -14,6 +14,7 @@ from pathlib import Path
 
 from forgezero.inference.errors import sanitize_error_message
 from forgezero.paths import WorkspaceBoundaryError, resolve_workspace_path
+from forgezero.sandbox import _clean_host_env
 from forgezero.stages.models import (
     MultiStageConfig,
     MultiStageSummary,
@@ -138,9 +139,15 @@ class MultiStageRunner:
 
     async def _check_harness(self, argv: list[str]) -> tuple[int, str]:
         timeout = self.config.harness_timeout_seconds
+        safe_env = _clean_host_env()
         if self._harness_runner is not None:
             result = self._harness_runner(
-                argv, cwd=self.harness_dir, capture_output=True, timeout=timeout, shell=False
+                argv,
+                cwd=self.harness_dir,
+                capture_output=True,
+                timeout=timeout,
+                shell=False,
+                env=safe_env,
             )
             output = result.stdout[:16384] + result.stderr[:16384]
             return result.returncode, sanitize_error_message(output.decode(errors="replace"))
@@ -152,8 +159,10 @@ class MultiStageRunner:
             cwd=self.harness_dir,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            env=safe_env,
         )
-        assert proc.stdout is not None
+        if proc.stdout is None:
+            raise RuntimeError("Harness subprocess did not expose stdout pipe.")
         output = bytearray()
         try:
             async with asyncio.timeout(timeout):
@@ -244,7 +253,10 @@ class MultiStageRunner:
                     export_res = git.export_commit_snapshot(new_sha, pending_stage)
                     if export_res.get("ok") and self.config.require_harness_stage_claim:
                         for previous in outcomes:
-                            assert previous.verified_commit_sha is not None
+                            if previous.verified_commit_sha is None:
+                                raise RuntimeError(
+                                    f"Missing verified_commit_sha for {previous.stage_name}."
+                                )
                             export_res = git.export_commit_snapshot(
                                 previous.verified_commit_sha, pending_root / previous.stage_name
                             )

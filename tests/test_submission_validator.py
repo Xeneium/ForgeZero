@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from forgezero.agents.mandates import get_role_mandate
 from forgezero.agents.roles import AgentRole
+from forgezero.inference.budget import GROQ_GPT_OSS_20B_ESTIMATE_PRICING
 from forgezero.submission.models import RequirementStatus, SubmissionCopySpec
 from forgezero.submission.validator import (
     aggregate_usage_export,
@@ -18,6 +19,7 @@ from forgezero.submission.validator import (
     scan_directory_for_secrets_and_pii,
     validate_room_json,
     validate_stage_dirs,
+    verify_fresh_clone_bundle,
 )
 
 
@@ -217,3 +219,82 @@ def test_submission_copy_spec_enforces_length_bounds() -> None:
 
     with pytest.raises(ValidationError):
         SubmissionCopySpec(title="Valid", summary="Y" * 281)
+
+
+def test_mandate_blocks_exposure_stage_and_room_blocks_forbidden_ids(tmp_path: Path) -> None:
+    leaked = audit_mandate_text(
+        "ATLAS",
+        "atlas.md",
+        "Harness: Custom\nModel: groq/openai/gpt-oss-20b\nComplete exposure stage-1.\n",
+    )
+    assert leaked.passed is False
+    assert "exposure" in leaked.leaked_terms_found
+    assert "stage-1" in leaked.leaked_terms_found
+
+    bad_room = tmp_path / "room.json"
+    probe_id = "71ae2063-0d3f-47a7-b606-61829a3845cf"
+    bad_room.write_text(
+        json.dumps({"messages": [{"sender_id": probe_id, "content": "hi"}]}),
+        encoding="utf-8",
+    )
+    chk = validate_room_json(
+        bad_room,
+        confirm_desktop_export=True,
+        forbidden_agent_ids=(probe_id,),
+    )
+    assert chk.status == RequirementStatus.INVALID
+    assert chk.contains_forbidden_agent_ids == [probe_id]
+
+
+def test_usage_pricing_opt_in_public_handle_and_fresh_clone(tmp_path: Path) -> None:
+    r1 = tmp_path / "u1.json"
+    r1.write_text(
+        json.dumps(
+            {
+                "run_id": "run-price-1",
+                "total_requests": 2,
+                "total_input_tokens": 1000,
+                "total_output_tokens": 500,
+                "total_tokens": 1500,
+                "usage_complete": True,
+                "total_elapsed_seconds": 2.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    priced = aggregate_usage_export(
+        [r1],
+        run_type="official_challenge",
+        pricing_config=GROQ_GPT_OSS_20B_ESTIMATE_PRICING,
+    )
+    assert priced.actual_billed_usd is None
+    assert priced.estimated_list_price_usd is not None and priced.estimated_list_price_usd > 0
+    assert "estimate_not_billed_invoice" in priced.pricing_note
+
+    bundle = tmp_path / "bundle"
+    (bundle / "mandates").mkdir(parents=True)
+    (bundle / "README.md").write_text("Owner: @sak" + "thixenium\n", encoding="utf-8")
+    (bundle / "FACTORY.md").write_text("Factory\n", encoding="utf-8")
+    (bundle / "usage.json").write_text("{}\n", encoding="utf-8")
+    (bundle / "mandates" / "atlas.md").write_text("ok\n", encoding="utf-8")
+
+    # Public handle allowed when explicitly allowlisted
+    fresh_ok = verify_fresh_clone_bundle(
+        bundle,
+        workspace_root=tmp_path,
+        allowed_public_handles=("@sak" + "thixenium",),
+    )
+    assert fresh_ok.passed is True
+    assert fresh_ok.security_findings_count == 0
+    assert fresh_ok.harness_check_status == "SKIPPED_NO_HARNESS"
+
+    # Raw local username and forbidden credential file rejected
+    (bundle / "note.txt").write_text("user: " + "sak" + "th\n", encoding="utf-8")
+    (bundle / "id_rsa").write_text("dummy\n", encoding="utf-8")
+    findings = scan_directory_for_secrets_and_pii(
+        bundle,
+        allowed_public_handles=("@sak" + "thixenium",),
+    )
+    cats = {f.category for f in findings}
+    assert "username" in cats
+    assert "forbidden_file" in cats

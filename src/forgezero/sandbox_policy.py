@@ -14,6 +14,22 @@ _FORBIDDEN_MOUNT_MARKERS: tuple[str, ...] = (
     ".env",
     ".git",
     ".venv",
+    ".secret.json",
+    ".secrets.json",
+    "credentials.json",
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".kdbx",
+    ".dpapi",
+    ".ovpn",
+    ".netrc",
+    ".pypirc",
+    ".npmrc",
+    "id_rsa",
+    "id_ed25519",
     "~",
 )
 
@@ -53,6 +69,27 @@ class SandboxPolicy:
     allowed_operations: tuple[str, ...] = DEFAULT_ALLOWED_OPERATIONS
 
 
+def is_privileged_user(user_spec: str | None) -> bool:
+    """Return True if *user_spec* is empty, root, UID/GID 0 (incl. +0/00), or unexpanded $VAR."""
+    if user_spec is None:
+        return True
+    cleaned = user_spec.strip()
+    if not cleaned or "$" in cleaned:
+        return True
+    parts = cleaned.split(":", 1)
+    for part in parts:
+        entry = part.strip().lower()
+        if not entry or entry == "root":
+            return True
+        if re.fullmatch(r"[+-]?[0-9]+", entry):
+            try:
+                if int(entry) == 0:
+                    return True
+            except ValueError:
+                return True
+    return False
+
+
 def validate_policy(policy: SandboxPolicy) -> None:
     """Validate that *policy* satisfies all mandatory fail-closed controls."""
     if not policy.image or policy.image.startswith("-") or not _IMAGE_REF_RE.match(policy.image):
@@ -77,7 +114,7 @@ def validate_policy(policy: SandboxPolicy) -> None:
     if not (8 <= policy.tmpfs_size_mb <= 512):
         raise SandboxConfigError("tmpfs_size_mb must be between 8 and 512 MB.")
 
-    if not policy.user or policy.user in {"root", "0", "0:0"} or policy.user.startswith("0:"):
+    if is_privileged_user(policy.user):
         raise SandboxConfigError("Sandbox container must run as a non-root user.")
 
     if not policy.drop_all_capabilities:

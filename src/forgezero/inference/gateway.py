@@ -1,16 +1,20 @@
 """Asynchronous Groq inference gateway with concurrency, retry, and budget controls."""
 
 import asyncio
+import json
 import logging
+import math
 import random
 import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 import groq
 import httpx
+from pydantic import TypeAdapter
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -67,26 +71,40 @@ class InferenceResult[T]:
     error_category: str | None = None
 
 
+def _sanitize_retry_after(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval):
+        return None
+    return max(0.0, min(fval, 60.0))
+
+
 def _parse_retry_after(exc: Exception) -> float | None:
     response = getattr(exc, "response", None)
     if response is not None:
         raw = response.headers.get("retry-after")
         if raw is not None:
             try:
-                val = float(raw)
-                return max(0.0, min(val, 60.0))
+                return _sanitize_retry_after(float(raw))
             except ValueError:
                 pass
     match_ms = re.search(r"try again in ([0-9]+(?:\.[0-9]+)?)ms", str(exc), re.IGNORECASE)
     if match_ms:
         try:
-            return max(0.25, min(float(match_ms.group(1)) / 1000.0, 30.0))
+            ms_val = float(match_ms.group(1))
+            if not math.isfinite(ms_val):
+                return None
+            return max(0.25, min(ms_val / 1000.0, 30.0))
         except ValueError:
             return None
     match = re.search(r"try again in ([0-9]+(?:\.[0-9]+)?)s", str(exc), re.IGNORECASE)
     if match:
         try:
-            return max(0.0, min(float(match.group(1)), 30.0))
+            s_val = float(match.group(1))
+            if not math.isfinite(s_val):
+                return None
+            return max(0.0, min(s_val, 30.0))
         except ValueError:
             return None
     return None
@@ -99,6 +117,20 @@ def _compute_backoff(attempt: int, retry_after: float | None = None) -> float:
     if retry_after is not None:
         delay = max(delay, retry_after + 1.0)
     return min(delay, 45.0)
+
+
+def _extract_json_object(raw_text: str) -> str:
+    """Strip optional code fences and return the outermost JSON object substring."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            cleaned = "\n".join(lines[1:-1]).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return cleaned[start : end + 1]
+    return cleaned
 
 
 def _estimate_input_tokens(messages: Sequence[ModelMessage]) -> int:
@@ -154,17 +186,20 @@ class _BudgetedModel(WrapperModel):
         try:
             response = await super().request(messages, model_settings, model_request_parameters)
             self.responses_received += 1
-            if response.finish_reason in {"length", "content_filter", "error"}:
+            if response.finish_reason == "error":
+                raise TransientInferenceError("Groq returned an incomplete response (error).")
+            if response.finish_reason in {"length", "content_filter"}:
                 raise ResponseValidationError(
                     f"Groq returned an incomplete response ({response.finish_reason})."
                 )
             return response
         finally:
             usage = response.usage if response is not None else None
-            measured = usage is not None and not usage.unmeasured_requests
+            finish_ok = response is not None and response.finish_reason != "error"
+            measured = finish_ok and usage is not None and not usage.unmeasured_requests
             for budget, rid in reserved:
                 await budget.record_outcome(
-                    succeeded=response is not None,
+                    succeeded=finish_ok,
                     input_tokens=usage.input_tokens if measured else None,
                     output_tokens=usage.output_tokens if measured else None,
                     reservation_id=rid,
@@ -181,12 +216,16 @@ class InferenceGateway:
         factory: GroqModelFactory | None = None,
         budget: RunBudgetTracker | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        reasoning_effort: Literal["low", "medium", "high"] | None = None,
+        use_prompted_output: bool = False,
     ) -> None:
         self.config = config
         self.factory = factory if factory is not None else GroqModelFactory(config)
         self.budget = budget if budget is not None else RunBudgetTracker(config)
         self._semaphore = asyncio.Semaphore(config.max_concurrency)
         self._sleep = sleep_fn
+        self._reasoning_effort = reasoning_effort
+        self._use_prompted_output = use_prompted_output
 
     def _sanitize(self, text: str, extra_secrets: Iterable[str] = ()) -> str:
         return sanitize_error_message(
@@ -234,10 +273,21 @@ class InferenceGateway:
 
         active_budgets = tuple(budgets) if budgets else (self.budget,)
         model = _BudgetedModel(self.factory.get_model(), active_budgets, effective_max_tokens)
+        plain_json_mode = self._use_prompted_output and tools is None and output_type is not str
+        resolved_prompt = prompt
+        if plain_json_mode:
+            adapter = TypeAdapter(output_type)
+            schema_json = json.dumps(adapter.json_schema(), separators=(",", ":"))
+            resolved_prompt = (
+                f"{prompt}\n\n"
+                "Respond with ONLY a single valid JSON object matching this JSON Schema "
+                "(no markdown fences, no extra prose):\n"
+                f"{schema_json}"
+            )
         agent: Agent[None, T] = Agent(
             model,
             system_prompt=session.system_prompt if session is not None else (),
-            output_type=output_type,
+            output_type=str if plain_json_mode else output_type,  # type: ignore[arg-type]
             toolsets=toolsets,
             retries=1,
         )
@@ -252,6 +302,8 @@ class InferenceGateway:
             total_tokens_limit=self.config.max_tokens_per_run,
         )
         model_settings: ModelSettings = {"max_tokens": effective_max_tokens}
+        if self._reasoning_effort is not None:
+            model_settings["groq_reasoning_effort"] = self._reasoning_effort  # type: ignore[typeddict-unknown-key]
 
         retries_used = 0
         last_error: InferenceError | None = None
@@ -268,7 +320,7 @@ class InferenceGateway:
                     history = session.get_history() if session is not None else None
                     result = await asyncio.wait_for(
                         agent.run(
-                            prompt,
+                            resolved_prompt,
                             message_history=history,
                             model_settings=model_settings,
                             usage_limits=usage_limits,
@@ -284,7 +336,21 @@ class InferenceGateway:
                     in_tok = out_tok = tot_tok = None
                 succeeded = True
 
-                if session is not None:
+                parsed_output: T = result.output
+                if plain_json_mode:
+                    raw_str = str(result.output)
+                    json_blob = _extract_json_object(raw_str)
+                    try:
+                        parsed_output = TypeAdapter(output_type).validate_json(json_blob)
+                    except Exception as parse_exc:
+                        err_cat = "response_validation_error"
+                        raise ResponseValidationError(
+                            self._sanitize(
+                                f"Plain-JSON output failed schema validation: {parse_exc}",
+                                extra_tuple,
+                            )
+                        ) from parse_exc
+                if session is not None and not plain_json_mode:
                     session.replace_history(result.all_messages())
 
                 duration = time.monotonic() - started
@@ -305,7 +371,7 @@ class InferenceGateway:
                     session_id=session_id,
                     provider=self.config.provider,
                     model=self.config.model,
-                    output=result.output,
+                    output=parsed_output,
                     duration_seconds=duration,
                     retries=retries_used,
                     input_tokens=in_tok,
@@ -337,7 +403,7 @@ class InferenceGateway:
                 retry_after = (
                     _parse_retry_after(exc)
                     if isinstance(exc, groq.RateLimitError)
-                    else getattr(exc, "retry_after", None)
+                    else _sanitize_retry_after(getattr(exc, "retry_after", None))
                 )
                 last_error = RateLimitError(
                     self._sanitize(f"Groq rate limit exceeded: {exc}", extra_tuple),
@@ -359,13 +425,18 @@ class InferenceGateway:
                 await self._sleep(_compute_backoff(attempt))
 
             except (
+                TransientInferenceError,
                 groq.APIConnectionError,
                 groq.InternalServerError,
                 ModelConnectionError,
             ) as exc:
                 err_cat = "transient_error"
-                last_error = TransientInferenceError(
-                    self._sanitize(f"Transient Groq API error: {exc}", extra_tuple)
+                last_error = (
+                    exc
+                    if isinstance(exc, TransientInferenceError)
+                    else TransientInferenceError(
+                        self._sanitize(f"Transient Groq API error: {exc}", extra_tuple)
+                    )
                 )
                 if attempt >= self.config.max_retries or (tools and model.responses_received):
                     raise last_error from exc
@@ -390,12 +461,37 @@ class InferenceGateway:
                         raise last_error from exc
                     retries_used += 1
                     await self._sleep(_compute_backoff(attempt, retry_after))
-                elif status >= 500 or (status == 400 and "output_parse_failed" in str(exc)):
-                    err_cat = "server_error" if status >= 500 else "output_parse_failed"
+                elif (
+                    status >= 500
+                    or status == 408
+                    or (
+                        status == 400
+                        and ("output_parse_failed" in str(exc) or "tool_use_failed" in str(exc))
+                    )
+                ):
+                    is_parse_or_tool_400 = status == 400
+                    err_cat = (
+                        "server_error"
+                        if status >= 500
+                        else (
+                            "request_timeout"
+                            if status == 408
+                            else (
+                                "tool_use_failed"
+                                if "tool_use_failed" in str(exc)
+                                else "output_parse_failed"
+                            )
+                        )
+                    )
                     last_error = TransientInferenceError(
                         self._sanitize(f"Groq transient error ({status}): {exc}", extra_tuple)
                     )
-                    if attempt >= self.config.max_retries or (tools and model.responses_received):
+                    retry_cap = (
+                        min(self.config.max_retries, 1)
+                        if is_parse_or_tool_400
+                        else self.config.max_retries
+                    )
+                    if attempt >= retry_cap or (tools and model.responses_received):
                         raise last_error from exc
                     retries_used += 1
                     await self._sleep(_compute_backoff(attempt))
@@ -432,5 +528,6 @@ class InferenceGateway:
                         err_cat,
                     )
 
-        assert last_error is not None
+        if last_error is None:
+            raise InferenceError("Inference failed without recording an error.")
         raise last_error

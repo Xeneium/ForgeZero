@@ -10,6 +10,7 @@ from pathlib import Path
 
 from forgezero.agents.mandates import get_role_mandate
 from forgezero.agents.roles import AgentRole
+from forgezero.inference.budget import GROQ_GPT_OSS_20B_ESTIMATE_PRICING
 from forgezero.paths import resolve_workspace_path
 from forgezero.sandbox_policy import SandboxPolicy
 from forgezero.submission.models import (
@@ -22,9 +23,11 @@ from forgezero.submission.validator import (
     UNRESOLVED_ELIGIBILITY_QUESTIONS,
     SubmissionSecurityError,
     audit_mandate_text,
+    load_official_vocabulary_terms,
     render_generic_mandate_file,
     validate_room_json,
     validate_stage_dirs,
+    verify_fresh_clone_bundle,
 )
 
 
@@ -134,10 +137,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Verify CHECKSUMS.sha256, secret/PII scan, and mandate fair-play audit.",
     )
     parser.add_argument("--bundle-dir", default=".forgezero/submission_package")
+    parser.add_argument("--deadline-utc", default="2026-12-22T17:00:00Z")
+    parser.add_argument(
+        "--harness-label",
+        default="ForgeZero Python Orchestrator (band-sdk + pydantic-ai)",
+    )
     parser.add_argument("--room-json", default=None)
     parser.add_argument("--confirm-desktop-export", action="store_true")
     parser.add_argument("--official-stages-dir", default=None)
     parser.add_argument("--official-usage-report", default=None)
+    parser.add_argument("--cover-image", default=None)
+    parser.add_argument("--allowed-public-handle", action="append", default=[])
+    parser.add_argument("--confirm-pdf-ready", action="store_true")
+    parser.add_argument("--confirm-video-url-ready", action="store_true")
+    parser.add_argument("--use-groq-list-pricing", action="store_true")
+    parser.add_argument("--fresh-clone-check", action="store_true")
+    parser.add_argument("--run-harness-check", action="store_true")
     parser.add_argument("--write-report", default=None)
     parser.add_argument("--forbidden-terms", nargs="*", default=[])
     args = parser.parse_args(argv)
@@ -148,16 +163,37 @@ def main(argv: list[str] | None = None) -> int:
     stages_path = (
         resolve_workspace_path(args.official_stages_dir, root) if args.official_stages_dir else None
     )
-    forbidden = tuple(args.forbidden_terms)
+    cover_path = resolve_workspace_path(args.cover_image, root) if args.cover_image else None
+    allowed_handles = tuple(args.allowed_public_handle)
+    forbidden = tuple(dict.fromkeys((*args.forbidden_terms, *load_official_vocabulary_terms(root))))
 
     if args.verify_bundle:
-        ok, issues = verify_submission_bundle(bundle_dir, forbidden_terms=forbidden)
+        ok, issues = verify_submission_bundle(
+            bundle_dir,
+            forbidden_terms=forbidden,
+            allowed_public_handles=allowed_handles,
+        )
+        fresh = (
+            verify_fresh_clone_bundle(
+                bundle_dir,
+                workspace_root=root,
+                harness_dir=root if args.run_harness_check else None,
+                run_harness_check=args.run_harness_check,
+                allowed_public_handles=allowed_handles,
+            )
+            if args.fresh_clone_check
+            else None
+        )
+        if fresh is not None and not fresh.passed:
+            ok = False
+            issues.extend(f"fresh_clone:{n}" for n in fresh.notes)
         payload = {
             "phase": "PHASE_11",
             "mode": "verify_bundle",
             "bundle_dir": args.bundle_dir,
             "verified": ok,
             "issues": issues,
+            "fresh_clone_audit": fresh.model_dump(mode="json") if fresh else None,
         }
         print(json.dumps(payload, indent=2))
         return 0 if ok else 1
@@ -179,11 +215,31 @@ def main(argv: list[str] | None = None) -> int:
                 room_json_path=room_path,
                 confirm_desktop_export=args.confirm_desktop_export,
                 official_stages_dir=stages_path,
+                cover_image_path=cover_path,
+                harness_label=args.harness_label,
+                deadline_utc=args.deadline_utc,
+                pricing_config=(
+                    GROQ_GPT_OSS_20B_ESTIMATE_PRICING if args.use_groq_list_pricing else None
+                ),
+                confirm_pdf_ready=args.confirm_pdf_ready,
+                confirm_video_url_ready=args.confirm_video_url_ready,
                 forbidden_terms=forbidden,
+                allowed_public_handles=allowed_handles,
             )
         except SubmissionSecurityError as exc:
             print(json.dumps({"phase": "PHASE_11", "status": "BLOCKED", "error": str(exc)}))
             return 2
+
+        fresh_audit = None
+        if args.fresh_clone_check:
+            fresh_audit = verify_fresh_clone_bundle(
+                bundle_dir,
+                workspace_root=root,
+                harness_dir=root if args.run_harness_check else None,
+                run_harness_check=args.run_harness_check,
+                allowed_public_handles=allowed_handles,
+            )
+            readiness = readiness.model_copy(update={"fresh_clone_audit": fresh_audit})
 
         report_json = readiness.model_dump_json(indent=2) + "\n"
         if args.write_report:
@@ -194,17 +250,21 @@ def main(argv: list[str] | None = None) -> int:
                     "phase": "PHASE_11",
                     "mode": "stage_bundle",
                     "bundle_dir": args.bundle_dir,
+                    "deadline_utc": readiness.deadline_utc,
                     "overall_ready_to_submit": readiness.overall_ready_to_submit,
                     "mandates_all_passed": all(m.passed for m in readiness.mandates),
                     "room_export_status": readiness.room_export.status.value,
                     "stage_1_status": readiness.stages[0].status.value,
+                    "cover_image_staged": readiness.cover_image_staged,
                     "security_findings_count": len(readiness.security_findings),
+                    "fresh_clone_passed": fresh_audit.passed if fresh_audit else None,
                     "allow_execution_default_false": readiness.allow_execution_default_false,
                 },
                 indent=2,
             )
         )
-        return 0 if all(m.passed for m in readiness.mandates) else 1
+        fresh_ok = fresh_audit is None or fresh_audit.passed
+        return 0 if (all(m.passed for m in readiness.mandates) and fresh_ok) else 1
 
     # Default: read-only audit / dry-run
     readiness = _run_read_only_audit(

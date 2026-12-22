@@ -49,6 +49,7 @@ class RepairWorker(Protocol):
         base_commit_sha: str,
         defect_report: DefectReport,
         attempt_number: int,
+        repo_map: str | None = None,
     ) -> RepairAttemptOutcome: ...
 
 
@@ -108,6 +109,7 @@ class ForgeRepairer:
         base_commit_sha: str,
         defect_report: DefectReport,
         attempt_number: int,
+        repo_map: str | None = None,
     ) -> RepairAttemptOutcome:
         """Ask FORGE to diagnose, edit, and commit a fix for *defect_report*."""
         defect_lines = "\n".join(
@@ -115,12 +117,16 @@ class ForgeRepairer:
             f"  Evidence: {d.evidence_excerpt[:300]}"
             for d in defect_report.defects[:4]
         )
+        repo_section = (
+            f"\nRepository Map:\n{repo_map.strip()}\n" if repo_map and repo_map.strip() else ""
+        )
         prompt = (
             f"Repair Attempt #{attempt_number} for Task {task.task_id}: {task.title}\n"
             f"Base Commit SHA: {base_commit_sha}\n"
             f"Task Description: {task.description}\n"
             f"Defect Report Summary: {defect_report.summary}\n"
-            f"Defects:\n{defect_lines}\n\n"
+            f"Defects:\n{defect_lines}\n"
+            f"{repo_section}\n"
             "Use your workspace and Git tools to inspect, fix, and commit a new commit SHA."
         )
 

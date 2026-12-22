@@ -9,6 +9,7 @@ from forgezero.sandbox import (
     SandboxPolicyViolationError,
     SandboxUnavailableError,
 )
+from forgezero.tools.repo_map import truncate_tool_output
 
 
 class ExecutionTools:
@@ -25,7 +26,14 @@ class ExecutionTools:
         self.task_workspace = Path(task_workspace)
         self.max_output_chars = max_output_chars
 
-    def _run_op(self, operation: str, args: list[str] | None = None) -> dict[str, object]:
+    def _run_op(
+        self,
+        operation: str,
+        args: list[str] | None = None,
+        *,
+        max_output_chars: int | None = None,
+        preserve_tail: bool = False,
+    ) -> dict[str, object]:
         safe_args = list(args) if args is not None else []
         if len(safe_args) > 20:
             return {
@@ -75,26 +83,42 @@ class ExecutionTools:
             }
 
         status = "timed_out" if res.timed_out else ("passed" if res.exit_code == 0 else "failed")
+        cap = self.max_output_chars if max_output_chars is None else max_output_chars
+        stdout_text, out_trunc = truncate_tool_output(res.stdout, cap, preserve_tail=preserve_tail)
+        stderr_text, err_trunc = truncate_tool_output(res.stderr, cap, preserve_tail=preserve_tail)
         return {
             "ok": res.exit_code == 0 and not res.timed_out,
             "status": status,
             "operation": operation,
             "exit_code": res.exit_code,
             "timed_out": res.timed_out,
-            "truncated": res.truncated,
+            "truncated": res.truncated or out_trunc or err_trunc,
             "cleanup_ok": res.cleanup_ok,
-            "stdout": res.stdout[: self.max_output_chars],
-            "stderr": res.stderr[: self.max_output_chars],
+            "stdout": stdout_text,
+            "stderr": stderr_text,
         }
 
     def run_python_version(self) -> dict[str, object]:
         """Run `python3 --version` inside the CPU-only sandbox."""
         return self._run_op("python_version")
 
-    def run_pytest(self, args: list[str] | None = None) -> dict[str, object]:
-        """Run `pytest` inside the CPU-only sandbox."""
-        return self._run_op("pytest", args if args is not None else ["-q"])
+    def run_pytest(
+        self, args: list[str] | None = None, *, max_output_chars: int | None = None
+    ) -> dict[str, object]:
+        """Run `pytest` inside the CPU-only sandbox (tail-preserving when truncated)."""
+        return self._run_op(
+            "pytest",
+            args if args is not None else ["-q"],
+            max_output_chars=max_output_chars,
+            preserve_tail=True,
+        )
 
-    def run_ruff(self, args: list[str] | None = None) -> dict[str, object]:
+    def run_ruff(
+        self, args: list[str] | None = None, *, max_output_chars: int | None = None
+    ) -> dict[str, object]:
         """Run `ruff` inside the CPU-only sandbox."""
-        return self._run_op("ruff", args if args is not None else ["check", "."])
+        return self._run_op(
+            "ruff",
+            args if args is not None else ["check", "."],
+            max_output_chars=max_output_chars,
+        )

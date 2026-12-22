@@ -1,6 +1,7 @@
 """Asynchronous BAND REST and WebSocket transport lifecycle management."""
 
 import asyncio
+import logging
 import random
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
@@ -19,6 +20,8 @@ from forgezero.band.errors import (
     BandMessageError,
     sanitize_band_error,
 )
+
+logger = logging.getLogger("forgezero.band.transport")
 
 
 class ConnectionState(StrEnum):
@@ -258,21 +261,21 @@ class BandAgentTransport:
         if ws is not None:
             try:
                 await ws.end_session()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("ws.end_session cleanup error: %s", type(exc).__name__)
         if self._ws_task is not None:
             if not self._ws_task.done():
                 self._ws_task.cancel()
                 try:
                     await self._ws_task
-                except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                    pass
+                except (asyncio.CancelledError, Exception) as exc:  # noqa: BLE001
+                    logger.debug("ws task cancel cleanup: %s", type(exc).__name__)
             self._ws_task = None
         if ws is not None and hasattr(ws, "__aexit__"):
             try:
                 await ws.__aexit__(None, None, None)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("ws.__aexit__ cleanup error: %s", type(exc).__name__)
 
     async def close(self) -> None:
         """Gracefully close WebSocket and REST clients without leaving orphaned tasks."""

@@ -302,3 +302,36 @@ def test_export_commit_snapshot_enforces_size_count_disk_and_cleanup(tmp_path: P
     assert "timed out" in str(r_to["error"]).lower()
     assert not out_to.exists()
     assert not list(tmp_path.glob(".snapshot_stage_*"))
+
+
+def test_git_env_and_config_hardening_and_snapshot_mode_normalization(tmp_path: Path) -> None:
+    """Git commands disable hooks/fsmonitor/symlinks and archive normalizes non-shebang modes."""
+    import os
+    import stat
+
+    from forgezero.tools.git_ops import _safe_git_config_args, _scrubbed_git_env
+
+    env = _scrubbed_git_env()
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    cfg = _safe_git_config_args()
+    assert f"core.hooksPath={os.devnull}" in cfg
+    assert "core.fsmonitor=false" in cfg
+    assert "protocol.file.allow=never" in cfg
+    assert "core.symlinks=false" in cfg
+
+    task_ws = tmp_path / "task_repo"
+    task_ws.mkdir()
+    raw_tar = _make_tar_bytes([("mod.py", b"x = 1\n", b"file")])
+    git = GitTools(
+        task_ws,
+        workspace_root=tmp_path,
+        popen_factory=lambda *a, **kw: _FakeStreamingProc(raw_tar),  # type: ignore[arg-type]
+    )
+    out_dir = tmp_path / "snap_mode"
+    res = git.export_commit_snapshot("1234567", out_dir)
+    assert res["ok"] is True
+    extracted = out_dir / "mod.py"
+    assert extracted.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(extracted.stat().st_mode) == 0o644

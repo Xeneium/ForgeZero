@@ -49,7 +49,7 @@ class SecretAndPiiFinding(BaseModel):
 
     file_relpath: str
     line_number: int = Field(ge=0)
-    category: Literal["secret_pattern", "local_path", "username", "forbidden_file"]
+    category: Literal["secret_pattern", "local_path", "username", "forbidden_file", "escape_link"]
     redacted_hint: str
 
 
@@ -63,6 +63,7 @@ class RoomExportCheck(BaseModel):
     is_verified_desktop_export: bool = False
     message_count: int | None = None
     distinct_senders: int | None = None
+    contains_forbidden_agent_ids: list[str] = Field(default_factory=list)
     status: RequirementStatus
     notes: list[str] = Field(default_factory=list)
 
@@ -95,6 +96,7 @@ class UsageExport(BaseModel):
     runs: list[RunUsageEntry] = Field(default_factory=list)
     total_requests: int = Field(ge=0)
     total_tokens: int | None = None
+    measured_tokens_lower_bound: int | None = None
     usage_complete: bool = False
     total_elapsed_seconds: float = Field(ge=0.0)
     estimated_cost_usd: float | None = None
@@ -133,13 +135,27 @@ class SubmissionCopySpec(BaseModel):
     summary: str = Field(min_length=10, max_length=280)
 
 
+class FreshCloneAuditResult(BaseModel):
+    """Outcome of copying a staged submission bundle into a clean temp dir and verifying it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    passed: bool
+    checked_dir_temp: bool
+    files_verified: int = Field(ge=0)
+    security_findings_count: int = Field(ge=0)
+    harness_check_status: Literal["PASSED", "FAILED", "SKIPPED_NO_HARNESS"]
+    notes: list[str] = Field(default_factory=list)
+
+
 class SubmissionReadinessReport(BaseModel):
     """Machine-readable submission audit report enforcing fail-closed readiness."""
 
     model_config = ConfigDict(extra="forbid")
 
     generated_at: str = Field(default_factory=utc_now_iso)
-    deadline_utc: str = "2026-12-21T17:00:00Z"
+    deadline_utc: str = "2026-12-22T17:00:00Z"
+    deadline_note: str = "Provisional 1-day extension — confirm exact cutoff on event hub"
     mode: str
     overall_ready_to_submit: bool
     checks: dict[str, RequirementStatus]
@@ -147,6 +163,8 @@ class SubmissionReadinessReport(BaseModel):
     room_export: RoomExportCheck
     stages: list[StageArtifactStatus]
     security_findings: list[SecretAndPiiFinding] = Field(default_factory=list)
+    fresh_clone_audit: FreshCloneAuditResult | None = None
+    cover_image_staged: bool = False
     unresolved_eligibility_questions: list[str] = Field(default_factory=list)
     manual_actions_remaining: list[str] = Field(default_factory=list)
     copy_spec: SubmissionCopySpec

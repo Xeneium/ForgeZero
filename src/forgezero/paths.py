@@ -9,13 +9,34 @@ class WorkspaceBoundaryError(ValueError):
 
 
 _FORBIDDEN_WORKSPACE_NAMES = frozenset({".git", ".env", ".venv"})
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
 
 
 def _check_no_nul_bytes(value: str | Path) -> str:
     text = str(value)
-    if "\x00" in text:
-        raise WorkspaceBoundaryError("Path contains NUL byte.")
+    if "\x00" in text or "\r" in text or "\n" in text:
+        raise WorkspaceBoundaryError("Path contains invalid control characters.")
+    if text.startswith(("\\\\", "//")):
+        raise WorkspaceBoundaryError("UNC network paths are not permitted.")
     return text
+
+
+def _check_no_ntfs_ads(target: Path) -> None:
+    """Reject NTFS Alternate Data Stream colons in path segments (preserving Windows drive)."""
+    parts = target.parts
+    start_idx = 1 if target.drive else 0
+    for part in parts[start_idx:]:
+        if ":" in part:
+            raise WorkspaceBoundaryError("NTFS alternate data stream syntax is not permitted.")
 
 
 def _is_link_or_junction(path: Path) -> bool:
@@ -48,6 +69,7 @@ def resolve_workspace_path(target: str | Path, workspace_root: str | Path) -> Pa
 
     root = Path(workspace_root).resolve(strict=False)
     candidate = Path(target)
+    _check_no_ntfs_ads(candidate)
 
     if not candidate.is_absolute():
         _ensure_no_escaping_links(candidate, root)
@@ -78,10 +100,17 @@ def validate_task_workspace(task_workspace: str | Path, project_root: str | Path
         raise WorkspaceBoundaryError("Task workspace must be a subdirectory, not the project root.")
 
     rel_parts = resolved.relative_to(root).parts
-    if any(part in _FORBIDDEN_WORKSPACE_NAMES or part.startswith(".env.") for part in rel_parts):
-        raise WorkspaceBoundaryError(
-            f"Task workspace '{resolved}' overlaps a protected project path."
-        )
+    for part in rel_parts:
+        normalized = part.rstrip(". ").lower()
+        stem = normalized.split(".", 1)[0]
+        if (
+            normalized in _FORBIDDEN_WORKSPACE_NAMES
+            or normalized.startswith(".env.")
+            or stem in _WINDOWS_RESERVED_DEVICE_NAMES
+        ):
+            raise WorkspaceBoundaryError(
+                f"Task workspace '{resolved}' overlaps a protected project path."
+            )
 
     if not resolved.is_dir():
         raise WorkspaceBoundaryError(f"Task workspace '{resolved}' must be an existing directory.")

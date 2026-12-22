@@ -17,6 +17,7 @@ from forgezero.band.credentials import CredentialStore
 from forgezero.env import diagnose_env_key, read_dotenv_filtered
 from forgezero.paths import resolve_workspace_path
 from forgezero.reliability.limits import list_forgezero_containers
+from forgezero.sandbox import _clean_host_env
 from forgezero.sandbox_policy import SandboxPolicy
 
 _REQUIRED_GITIGNORE_RULES = (
@@ -65,11 +66,13 @@ def run_doctor(
     uv_bin = shutil.which("uv")
     if uv_bin:
         try:
+            safe_env = _clean_host_env()
             ver_proc = subprocess.run(
                 ["uv", "--version"],
                 capture_output=True,
                 timeout=5.0,
                 shell=False,
+                env=safe_env,
             )
             uv_ver = (ver_proc.stdout or b"").decode("utf-8", errors="replace").strip()
             lock_proc = subprocess.run(
@@ -78,7 +81,7 @@ def run_doctor(
                 capture_output=True,
                 timeout=15.0,
                 shell=False,
-                env={**os.environ, "UV_CACHE_DIR": str(workspace_root / ".uv_cache")},
+                env={**safe_env, "UV_CACHE_DIR": str(workspace_root / ".uv_cache")},
             )
             checks.append(
                 _check(
@@ -166,20 +169,34 @@ def run_doctor(
     else:
         checks.append(_check("dotenv_structure", "WARN", ".env file not present"))
 
-    # 6. Dockerfile base digest & pinned tools
+    # 6. Dockerfile base digest & pinned tools (cross-checked against uv.lock)
     df_path = workspace_root / "docker" / "sandbox" / "Dockerfile"
     if df_path.is_file():
         df_text = df_path.read_text(encoding="utf-8", errors="replace")
         has_digest = bool(re.search(r"python:3\.13-slim@sha256:[0-9a-f]{64}", df_text))
-        has_pytest_pin = "pytest==" in df_text
-        has_ruff_pin = "ruff==" in df_text
-        status = "PASS" if (has_digest and has_pytest_pin and has_ruff_pin) else "WARN"
+        df_pytest = re.search(r"pytest==([0-9]+\.[0-9]+\.[0-9]+)", df_text)
+        df_ruff = re.search(r"ruff==([0-9]+\.[0-9]+\.[0-9]+)", df_text)
+        has_pytest_pin = bool(df_pytest)
+        has_ruff_pin = bool(df_ruff)
+        lock_match_detail = ""
+        lock_ok = True
+        lock_path = workspace_root / "uv.lock"
+        if lock_path.is_file() and (df_pytest or df_ruff):
+            lock_text = lock_path.read_text(encoding="utf-8", errors="replace")
+            for pkg, match in (("pytest", df_pytest), ("ruff", df_ruff)):
+                if not match:
+                    continue
+                lm = re.search(rf'name = "{pkg}"\s+version = "([^"]+)"', lock_text)
+                if lm and lm.group(1) != match.group(1):
+                    lock_ok = False
+                    lock_match_detail += f", {pkg}_drift={match.group(1)}!={lm.group(1)}"
+        status = "PASS" if (has_digest and has_pytest_pin and has_ruff_pin and lock_ok) else "WARN"
         checks.append(
             _check(
                 "dockerfile_pins",
                 status,
                 f"base_sha256_pinned={has_digest}, pytest_pinned={has_pytest_pin}, "
-                f"ruff_pinned={has_ruff_pin}",
+                f"ruff_pinned={has_ruff_pin}, lock_match={lock_ok}{lock_match_detail}",
             )
         )
     else:
@@ -210,11 +227,13 @@ def run_doctor(
         checks.append(_check("docker_daemon", "SKIPPED", "Pass --check-docker to query daemon"))
     else:
         try:
+            docker_env = _clean_host_env()
             info_proc = subprocess.run(
                 ["docker", "info", "--format", "{{.OSType}} {{.ServerVersion}}"],
                 capture_output=True,
                 timeout=8.0,
                 shell=False,
+                env=docker_env,
             )
             if info_proc.returncode == 0:
                 detail = (info_proc.stdout or b"").decode("utf-8", errors="replace").strip()
@@ -224,6 +243,7 @@ def run_doctor(
                     capture_output=True,
                     timeout=8.0,
                     shell=False,
+                    env=docker_env,
                 )
                 img_found = bool(
                     img_proc.returncode == 0
@@ -236,7 +256,7 @@ def run_doctor(
                         f"{docker_image} present={img_found}",
                     )
                 )
-                orphans = list_forgezero_containers()
+                orphans = list_forgezero_containers(prefixes=("forgezero-sbx-", "forgezero-svc-"))
                 checks.append(
                     _check(
                         "orphan_containers",

@@ -85,3 +85,44 @@ def test_workspace_tools_blocks_windows_junction_escape(tmp_path: Path) -> None:
     finally:
         if junction.exists():
             subprocess.run(["cmd", "/c", "rmdir", str(junction)], capture_output=True, shell=False)
+
+
+@pytest.mark.parametrize(
+    "bad_rel",
+    [
+        ".ENV",
+        ".Env.Local",
+        ".GIT/config",
+        "key.SECRET.JSON",
+        ".env.",
+        ".env ",
+        "CON",
+        "con.txt",
+        "NUL",
+        "COM1.log",
+        "file.txt::$DATA",
+        r"\\server\share\secret.txt",
+        "//server/share/secret.txt",
+        "ok.py\r\n.env",
+        "app.secrets.json",
+        "cert.p12",
+        "bundle.pfx",
+        "store.jks",
+        "vault.kdbx",
+        "blob.dpapi",
+        "vpn.ovpn",
+        "credentials.json",
+        ".netrc",
+        ".pypirc",
+        ".npmrc",
+        "id_rsa",
+        "id_ed25519_prod",
+        "serviceAccountKey.json",
+        "service-account-prod.json",
+    ],
+)
+def test_windows_traps_and_case_variants_blocked(bad_rel: str) -> None:
+    """Case-insensitive secrets, trailing dot/space, device names, ADS, and UNC paths block."""
+    from forgezero.tools.workspace import is_blocked_relative_path
+
+    assert is_blocked_relative_path(bad_rel) is True

@@ -16,7 +16,7 @@ from pydantic import (
 
 from forgezero.agents.permissions import HandoffType, validate_handoff_permission
 from forgezero.agents.roles import AgentRole
-from forgezero.band.events import InboundBandMessage
+from forgezero.band.events import InboundBandMessage, is_uuid_anchored_mention
 
 _HANDOFF_BLOCK_RE = re.compile(
     r"```forgezero-handoff\s*(\{.*?\})\s*```",
@@ -144,10 +144,18 @@ def render_band_message(
     envelope: HandoffEnvelope,
     *,
     recipient_agent_name: str | None = None,
+    recipient_agent_id: str | None = None,
     max_message_bytes: int = 16384,
 ) -> str:
-    """Render a human-readable BAND message with @mention and fenced JSON handoff block."""
-    mention_prefix = f"@{recipient_agent_name} " if recipient_agent_name else ""
+    """Render a human-readable BAND message with UUID @[[id]] anchor and fenced JSON block."""
+    if recipient_agent_id and recipient_agent_name:
+        mention_prefix = f"@[[{recipient_agent_id}]] @{recipient_agent_name} "
+    elif recipient_agent_id:
+        mention_prefix = f"@[[{recipient_agent_id}]] "
+    elif recipient_agent_name:
+        mention_prefix = f"@{recipient_agent_name} "
+    else:
+        mention_prefix = ""
     to_label = envelope.to_role.value if envelope.to_role else "OPERATOR"
     header = (
         f"[{envelope.from_role.value} -> {to_label} | {envelope.handoff_type.value} | "
@@ -219,11 +227,11 @@ def validate_incoming_handoff(
             f"Handoff addressed to '{envelope.to_role}', not '{self_role.value}'."
         )
 
-    is_mentioned = (
-        self_agent_id in event.mentions
-        or self_agent_name in event.mentions
-        or f"@{self_agent_name}" in event.content
-        or f"@[[{self_agent_id}]]" in event.content
+    is_mentioned = is_uuid_anchored_mention(
+        event.mentions,
+        event.content,
+        self_agent_id=self_agent_id,
+        self_agent_name=self_agent_name,
     )
     if not is_mentioned:
         raise HandoffValidationError(f"Agent '{self_agent_name}' was not explicitly @mentioned.")

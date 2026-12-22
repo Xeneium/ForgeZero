@@ -18,6 +18,7 @@ from forgezero.paths import (
     resolve_workspace_path,
     validate_task_workspace,
 )
+from forgezero.tools.repo_map import truncate_tool_output
 from forgezero.tools.workspace import is_blocked_relative_path
 
 _GIT_REF_RE = re.compile(r"^(?:HEAD|[0-9a-fA-F]{7,40})$")
@@ -99,7 +100,24 @@ def _is_ignorable_cache_path(rel_path: str) -> bool:
 
 def _scrubbed_git_env() -> dict[str, str]:
     """Minimal host env for git CLI without leaking API keys, tokens, or GPU vars."""
-    return {k: v for k in _ALLOWED_HOST_ENV_KEYS if (v := os.environ.get(k)) is not None}
+    env = {k: v for k in _ALLOWED_HOST_ENV_KEYS if (v := os.environ.get(k)) is not None}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _safe_git_config_args() -> tuple[str, ...]:
+    """Disable hooks, fsmonitor, file-protocol clones, and symlink checkout in untrusted repos."""
+    return (
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "core.symlinks=false",
+    )
 
 
 def _decode_bounded(raw: bytes, limit: int) -> tuple[str, bool]:
@@ -142,7 +160,7 @@ class GitTools:
 
     def _run_git(self, args: list[str]) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(
-            ["git", *args],
+            ["git", *_safe_git_config_args(), *args],
             cwd=self.task_workspace,
             capture_output=True,
             timeout=self.timeout_seconds,
@@ -175,7 +193,9 @@ class GitTools:
         lines = [line for line in out.splitlines() if line.strip()]
         return {"ok": True, "clean": len(lines) == 0, "entries": lines, "truncated": trunc}
 
-    def git_diff(self, ref: str = "HEAD") -> dict[str, object]:
+    def git_diff(
+        self, ref: str = "HEAD", *, max_output_chars: int | None = None
+    ) -> dict[str, object]:
         """Return bounded unified diff against *ref* (handles unborn HEAD cleanly)."""
         try:
             safe_ref = self._validate_ref(ref)
@@ -195,9 +215,12 @@ class GitTools:
             err, _ = _decode_bounded(proc.stderr, self.max_output_bytes)
             return {"ok": False, "error": sanitize_error_message(err.strip())}
         out, trunc = _decode_bounded(proc.stdout, self.max_output_bytes)
-        return {"ok": True, "ref": safe_ref, "diff": out, "truncated": trunc}
+        out, char_trunc = truncate_tool_output(out, max_output_chars)
+        return {"ok": True, "ref": safe_ref, "diff": out, "truncated": trunc or char_trunc}
 
-    def git_log(self, max_count: int = 10) -> dict[str, object]:
+    def git_log(
+        self, max_count: int = 10, *, max_output_chars: int | None = None
+    ) -> dict[str, object]:
         """Return bounded recent commit summaries."""
         limit = max(1, min(max_count, 50))
         head_check = self._run_git(["rev-parse", "--verify", "HEAD"])
@@ -209,6 +232,7 @@ class GitTools:
             err, _ = _decode_bounded(proc.stderr, self.max_output_bytes)
             return {"ok": False, "error": sanitize_error_message(err.strip())}
         out, _ = _decode_bounded(proc.stdout, self.max_output_bytes)
+        out, _ = truncate_tool_output(out, max_output_chars)
         commits = []
         for line in out.splitlines():
             if "|" in line:
@@ -216,7 +240,9 @@ class GitTools:
                 commits.append({"sha": sha, "subject": subject})
         return {"ok": True, "commits": commits}
 
-    def git_show_commit(self, commit_sha: str) -> dict[str, object]:
+    def git_show_commit(
+        self, commit_sha: str, *, max_output_chars: int | None = None
+    ) -> dict[str, object]:
         """Return bounded commit summary and patch for *commit_sha*."""
         try:
             safe_sha = self._validate_ref(commit_sha)
@@ -228,7 +254,8 @@ class GitTools:
             err, _ = _decode_bounded(proc.stderr, self.max_output_bytes)
             return {"ok": False, "error": sanitize_error_message(err.strip())}
         out, trunc = _decode_bounded(proc.stdout, self.max_output_bytes)
-        return {"ok": True, "commit_sha": safe_sha, "output": out, "truncated": trunc}
+        out, char_trunc = truncate_tool_output(out, max_output_chars)
+        return {"ok": True, "commit_sha": safe_sha, "output": out, "truncated": trunc or char_trunc}
 
     def git_commit(self, message: str, paths: list[str] | None = None) -> dict[str, object]:
         """Stage safe task files and create a commit with *message*."""
@@ -353,7 +380,7 @@ class GitTools:
 
         try:
             proc = self._popen_factory(
-                ["git", "archive", "--format=tar", safe_sha],
+                ["git", *_safe_git_config_args(), "archive", "--format=tar", safe_sha],
                 cwd=self.task_workspace,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

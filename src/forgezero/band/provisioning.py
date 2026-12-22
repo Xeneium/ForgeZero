@@ -1,5 +1,6 @@
 """Existing-agent discovery, safe registration, reconciliation, and identity verification."""
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -17,6 +18,8 @@ from forgezero.band.errors import (
     BandRegistrationError,
     sanitize_band_error,
 )
+
+logger = logging.getLogger("forgezero.band.provisioning")
 
 
 class RegistrationState(StrEnum):
@@ -112,7 +115,8 @@ class BandProvisioner:
 
     def _require_user_key(self) -> str:
         validate_band_config(self.config, require_user_key=True)
-        assert self.config.user_api_key is not None
+        if self.config.user_api_key is None:
+            raise RuntimeError("Missing required BAND_USER_API_KEY.")
         return self.config.user_api_key.get_secret_value()
 
     def _sanitize(self, text: str) -> str:
@@ -329,12 +333,13 @@ class BandProvisioner:
                     rest_url=self.config.rest_url,
                     state=RegistrationState.RECONCILIATION_REQUIRED,
                 )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as meta_exc:  # noqa: BLE001
+                logger.debug("reconciliation checkpoint write failed: %s", type(meta_exc).__name__)
             raise BandReconciliationError(
-                self._sanitize(
+                sanitize_band_error(
                     f"Remote agent '{agent_name}' ({agent_id}) registered, "
-                    f"but local credential persistence failed: {exc}"
+                    f"but local credential persistence failed: {exc}",
+                    secrets=(user_key, api_key),
                 )
             ) from exc
 
