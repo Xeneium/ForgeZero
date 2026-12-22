@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from forgezero.paths import resolve_workspace_path
+from forgezero.sandbox import _clean_host_env
 
 
 def verify_current_sandbox(root: Path, image: str) -> str:
@@ -14,12 +15,15 @@ def verify_current_sandbox(root: Path, image: str) -> str:
     probe = resolve_workspace_path("scripts/sandbox/verify_sandbox.py", root)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}", image):
         raise ValueError("Invalid Docker image reference.")
+    safe_env = _clean_host_env()
     inspect = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Id}}", image],
         cwd=root,
         capture_output=True,
         check=False,
         timeout=10,
+        shell=False,
+        env=safe_env,
     )
     image_id = inspect.stdout.decode("ascii", errors="replace").strip()
     if inspect.returncode or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
@@ -30,8 +34,15 @@ def verify_current_sandbox(root: Path, image: str) -> str:
         capture_output=True,
         check=False,
         timeout=180,
+        shell=False,
+        env=safe_env,
     )
-    report = json.loads(proc.stdout)
+    try:
+        report = json.loads(proc.stdout)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("Sandbox verification probe returned invalid JSON.") from exc
+    if not isinstance(report, dict):
+        raise RuntimeError("Sandbox verification probe returned a non-object JSON payload.")
     checks = report.get("checks", {})
     digest = checks.get("base_image_digest", {}).get("image_id", "")
     required = {

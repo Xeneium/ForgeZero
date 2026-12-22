@@ -39,7 +39,22 @@ _FORBIDDEN_PARTS = frozenset(
         ".sentinel_tests",
     }
 )
-_FORBIDDEN_SUFFIXES = (".secret.json", ".pem", ".key")
+_FORBIDDEN_SUFFIXES = (
+    ".secret.json",
+    ".secrets.json",
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".kdbx",
+    ".dpapi",
+    ".ovpn",
+)
+_FORBIDDEN_EXACT_LOWER = frozenset(
+    {"credentials.json", ".netrc", ".pypirc", ".npmrc", "serviceaccountkey.json"}
+)
+_FORBIDDEN_PREFIXES = ("id_rsa", "id_ed25519", "service-account")
 
 
 class ReleaseSecurityError(RuntimeError):
@@ -74,10 +89,16 @@ class ReleaseManifest(BaseModel):
 def _is_forbidden_rel(rel_posix: str) -> bool:
     parts = [p for p in Path(rel_posix).parts if p not in {".", ""}]
     for part in parts:
-        lower = part.lower()
-        if part in _FORBIDDEN_PARTS or lower == ".env" or lower.startswith(".env."):
+        lower = part.rstrip(". ").lower()
+        if (
+            lower in _FORBIDDEN_PARTS
+            or lower in _FORBIDDEN_EXACT_LOWER
+            or lower == ".env"
+            or lower.startswith(".env.")
+            or lower.startswith(_FORBIDDEN_PREFIXES)
+        ):
             return True
-    return any(rel_posix.lower().endswith(suf) for suf in _FORBIDDEN_SUFFIXES)
+    return any(rel_posix.rstrip(". ").lower().endswith(suf) for suf in _FORBIDDEN_SUFFIXES)
 
 
 def _atomic_write(target: Path, content: str, workspace_root: Path) -> None:
@@ -120,7 +141,7 @@ def build_deterministic_tar_gz(source_dir: Path, archive_path: Path) -> str:
                     info.gid = 0
                     info.uname = ""
                     info.gname = ""
-                    info.mode = 0o644
+                    info.mode = 0o755 if data.startswith(b"#!") else 0o644
                     import io
 
                     tf.addfile(info, io.BytesIO(data))

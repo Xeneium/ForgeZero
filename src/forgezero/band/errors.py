@@ -6,7 +6,9 @@ from collections.abc import Iterable
 from forgezero.inference.errors import sanitize_error_message
 
 _BAND_SECRET_PATTERN = re.compile(r"band_[A-Za-z0-9_-]{8,}")
-_URL_TOKEN_PATTERN = re.compile(r"([?&](?:token|api_key|key|secret)=)[^&\s]+", re.IGNORECASE)
+_URL_TOKEN_PATTERN = re.compile(
+    r"([?&](?:token|access_token|api_key|key|secret)=)[^&\s]+", re.IGNORECASE
+)
 
 
 class BandError(RuntimeError):

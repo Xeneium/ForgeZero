@@ -87,7 +87,8 @@ async def _run_probes(
             "Return a structured JSON object with status='ready' and value=7.",
             output_type=ProbeSchema,
         )
-        assert isinstance(p2.output, ProbeSchema)
+        if not isinstance(p2.output, ProbeSchema):
+            raise TypeError(f"Expected ProbeSchema, got {type(p2.output).__name__}.")
         probes["probe_2_structured"] = {
             "status": "LIVE_VERIFIED",
             "output": p2.output.model_dump(),
@@ -135,7 +136,8 @@ async def _run_probes(
                 output_type=ToolOutputSchema,
                 tools=comb_registry,
             )
-            assert isinstance(p4.output, ToolOutputSchema)
+            if not isinstance(p4.output, ToolOutputSchema):
+                raise TypeError(f"Expected ToolOutputSchema, got {type(p4.output).__name__}.")
             if p4.tool_calls_made < 1 or p4.output.result != 42 or not p4.output.used_tool:
                 probes["probe_4_combined"] = {"status": "FAIL"}
                 print("[Probe 4 FAIL] Combined tool + structured output did not match.")

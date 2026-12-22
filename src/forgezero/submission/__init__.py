@@ -1,6 +1,7 @@
 """Phase 11 submission validation, fair-play auditing, and clean staging toolkit."""
 
 from forgezero.submission.models import (
+    FreshCloneAuditResult,
     MandateAuditResult,
     RequirementStatus,
     RoomExportCheck,
@@ -21,9 +22,11 @@ from forgezero.submission.validator import (
     scan_directory_for_secrets_and_pii,
     validate_room_json,
     validate_stage_dirs,
+    verify_fresh_clone_bundle,
 )
 
 __all__ = [
+    "FreshCloneAuditResult",
     "MandateAuditResult",
     "RequirementStatus",
     "RoomExportCheck",
@@ -42,5 +45,6 @@ __all__ = [
     "stage_submission_bundle",
     "validate_room_json",
     "validate_stage_dirs",
+    "verify_fresh_clone_bundle",
     "verify_submission_bundle",
 ]

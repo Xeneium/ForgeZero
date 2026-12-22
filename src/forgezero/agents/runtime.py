@@ -24,7 +24,12 @@ from forgezero.agents.permissions import (
 )
 from forgezero.agents.roles import AgentIdentitySpec, AgentRole
 from forgezero.band.errors import sanitize_band_error
-from forgezero.band.events import BoundedDeduplicator, InboundBandMessage, parse_and_validate_event
+from forgezero.band.events import (
+    BoundedDeduplicator,
+    InboundBandMessage,
+    is_uuid_anchored_mention,
+    parse_and_validate_event,
+)
 from forgezero.band.transport import ConnectionState
 from forgezero.inference.budget import RunBudgetTracker
 from forgezero.inference.errors import BudgetExceededError
@@ -157,11 +162,11 @@ class ProductionAgentRuntime:
         await self.transport.close()
 
     def _is_mentioned(self, event: InboundBandMessage) -> bool:
-        return (
-            self.agent_id in event.mentions
-            or self.spec.agent_name in event.mentions
-            or f"@{self.spec.agent_name}" in event.content
-            or f"@[[{self.agent_id}]]" in event.content
+        return is_uuid_anchored_mention(
+            event.mentions,
+            event.content,
+            self_agent_id=self.agent_id,
+            self_agent_name=self.spec.agent_name,
         )
 
     async def handle_raw_event(self, raw_event: Any) -> HandoffEnvelope | None:
@@ -279,7 +284,8 @@ class ProductionAgentRuntime:
             raise
 
         decision = inf_result.output
-        assert isinstance(decision, AgentDecision)
+        if not isinstance(decision, AgentDecision):
+            raise TypeError(f"Expected AgentDecision output, got {type(decision).__name__}.")
 
         if decision.to_role is None:
             _default_recipients: dict[tuple[AgentRole, HandoffType], AgentRole] = {
@@ -340,6 +346,7 @@ class ProductionAgentRuntime:
         rendered = render_band_message(
             outbound,
             recipient_agent_name=recipient_name,
+            recipient_agent_id=mention_ids[0] if mention_ids else None,
             max_message_bytes=self.max_message_bytes,
         )
         sent_msg_id = await self.transport.send_message(

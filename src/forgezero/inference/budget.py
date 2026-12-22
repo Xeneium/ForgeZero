@@ -63,6 +63,9 @@ def build_tpm_tier_profile(tier: Literal["free", "developer"] = "free") -> TpmTi
     )
 
 
+InferenceTierProfile = TpmTierProfile
+
+
 @dataclass(frozen=True, slots=True)
 class _InFlightReservation:
     """Per-request reservation held atomically while provider execution is pending."""

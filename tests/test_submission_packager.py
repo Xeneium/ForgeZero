@@ -91,3 +91,59 @@ def test_stage_bundle_fails_closed_on_secret_canary_in_official_stage(tmp_path: 
             usage_report_paths=[usage_path],
             official_stages_dir=stages_src,
         )
+
+
+def test_stage_bundle_cover_image_magic_bytes_and_mode3_checks(tmp_path: Path) -> None:
+    usage_path = _make_fake_usage_report(tmp_path)
+    bundle_dir = tmp_path / ".forgezero" / "submission_package"
+
+    fake_png = tmp_path / "fake.png"
+    fake_png.write_text("not really a png", encoding="utf-8")
+    with pytest.raises(SubmissionSecurityError, match="magic-byte"):
+        stage_submission_bundle(
+            workspace_root=tmp_path,
+            bundle_dir=bundle_dir,
+            usage_report_paths=[usage_path],
+            cover_image_path=fake_png,
+        )
+
+    real_png = tmp_path / "cover.png"
+    real_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    room_file = tmp_path / "desktop_room.json"
+    room_file.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {"sender_id": "atlas", "content": "plan"},
+                    {"sender_id": "forge", "content": "build"},
+                    {"sender_id": "sentinel", "content": "verify"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    stages_src = tmp_path / "official_stages"
+    (stages_src / "stage-1").mkdir(parents=True)
+    (stages_src / "stage-1" / "app.py").write_text("ok = True\n", encoding="utf-8")
+
+    readiness = stage_submission_bundle(
+        workspace_root=tmp_path,
+        bundle_dir=bundle_dir,
+        usage_report_paths=[usage_path],
+        room_json_path=room_file,
+        confirm_desktop_export=True,
+        official_stages_dir=stages_src,
+        cover_image_path=real_png,
+        confirm_pdf_ready=True,
+        confirm_video_url_ready=True,
+    )
+    assert readiness.cover_image_staged is True
+    assert (bundle_dir / "assets" / "forgezero_cover.png").is_file()
+    assert "![ForgeZero](assets/forgezero_cover.png)" in (bundle_dir / "README.md").read_text(
+        encoding="utf-8"
+    )
+    assert readiness.checks["room_json"].value == "READY"
+    assert readiness.checks["official_stages"].value == "READY"
+    assert readiness.checks["presentation_pdf"].value == "READY"
+    assert readiness.checks["demo_video_url"].value == "READY"
+    assert readiness.overall_ready_to_submit is False

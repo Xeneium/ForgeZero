@@ -26,15 +26,25 @@ from forgezero.agents.mandates import get_role_mandate
 from forgezero.agents.permissions import HandoffType
 from forgezero.agents.roles import AgentIdentitySpec, AgentRole, default_team_specs
 from forgezero.band.credentials import AgentCredentialRecord
-from forgezero.band.events import BoundedDeduplicator, InboundBandMessage, parse_and_validate_event
+from forgezero.band.events import (
+    BoundedDeduplicator,
+    InboundBandMessage,
+    is_uuid_anchored_mention,
+    parse_and_validate_event,
+)
 from forgezero.band.transport import BandAgentTransport
-from forgezero.inference.budget import GROQ_GPT_OSS_20B_ESTIMATE_PRICING, RunBudgetTracker
+from forgezero.inference.budget import (
+    GROQ_GPT_OSS_20B_ESTIMATE_PRICING,
+    PricingConfig,
+    RunBudgetTracker,
+)
 from forgezero.inference.errors import BudgetExceededError
 from forgezero.inference.gateway import InferenceGateway
 from forgezero.inference.history import ConversationSession
+from forgezero.observability.logging import AgentRoleLabel, LogLevel, StructuredEventLogger
 from forgezero.paths import resolve_workspace_path
 from forgezero.planning.models import TaskPlan
-from forgezero.planning.planner import AtlasPlanner
+from forgezero.planning.planner import AtlasPlanner, build_task_spec_excerpt
 from forgezero.planning.store import TaskStore
 from forgezero.planning.tracker import TaskTracker
 from forgezero.rehearsal.artifacts import (
@@ -67,6 +77,7 @@ from forgezero.sandbox_policy import SandboxPolicy
 from forgezero.tools.execution import ExecutionTools
 from forgezero.tools.git_ops import GitTools
 from forgezero.tools.registry import build_role_tool_registry
+from forgezero.tools.repo_map import build_repo_map
 from forgezero.tools.workspace import WorkspaceTools, is_blocked_relative_path
 from forgezero.verification.models import (
     DefectReport,
@@ -80,6 +91,10 @@ FORGE_IMPLEMENT_SYSTEM_PROMPT = (
     "You are FORGE, Software Implementation Engineer for ForgeZero. "
     "Implement the assigned task cleanly inside the task workspace using only standard library "
     "Python unless the task explicitly asks otherwise. Keep code minimal, clean, and well-typed. "
+    "If the task requires a Dockerfile for an offline HTTP service, base it on locally cached "
+    "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7, "
+    "run as non-root 65532:65532, use stdlib/vendored deps with zero outbound network, listen on "
+    "the PORT env var (default 8080), and serve GET /health returning HTTP 200 promptly. "
     "Commit all intended files with git_commit so a new commit SHA is created. Never stage "
     "secrets or .env files. Never modify SENTINEL tests or claim verification approval. "
     "Return ForgeImplementationDraft with summary and commit_sha."
@@ -108,15 +123,23 @@ class ForgeFileSubmission(BaseModel):
 
 FORGE_COMPACT_SYSTEM_PROMPT = (
     "You are FORGE, Software Implementation Engineer for ForgeZero. "
-    "Write clean, Python 3.13, Ruff-compliant standard-library Python code matching the "
-    "task specification and exact public function signatures/return types. "
+    "Implement ONLY in Python 3.13 standard library (e.g. server.py with http.server, "
+    "json, threading — NEVER Go, Node, Rust, or external packages). "
+    "Write clean, Ruff-compliant code matching the task specification and exact public "
+    "function signatures/return types. "
+    "If a Dockerfile is requested for an offline service, use FROM "
+    "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7, "
+    "non-root 65532:65532, zero outbound network, no pip/apt installs, PORT env var "
+    "(default 8080), and fast /health 200. "
     "Use built-in generic types (list[dict], dict[str, float]) — do NOT import "
     "typing.List/Dict/Tuple. "
     "Do NOT add '# -*- coding: utf-8 -*-' comments, unused imports, markdown fences, or "
     "'*** End of File ***' markers. Handle blank/edge inputs cleanly per the specification. "
-    "Return ForgeFileSubmission mapping relative file paths (e.g. 'ledger.py') to complete "
-    "valid UTF-8 Python source code, plus summary and commit_message. "
-    "Never include secrets, .env files, or test files meant to replace independent QA."
+    "Return ForgeFileSubmission mapping relative file paths (e.g. 'server.py') to complete "
+    "valid UTF-8 Python source code (plus Dockerfile and RUN.md if requested), summary, and "
+    "commit_message. "
+    "Never include secrets, .env files, or test files meant to replace independent QA. "
+    "Keep code concise and valid JSON so the output never truncates."
 )
 
 
@@ -197,6 +220,18 @@ def _build_correlation_id(run_id: str, task_id: str) -> str:
     return f"p9-{run_part}-{task_part}-{uuid.uuid4().hex[:6]}"
 
 
+def _matches_expected_content(actual: str, expected: str, recipient_uuid: str) -> bool:
+    """Match BAND-echoed content allowing only the recipient's @[[<uuid>]] prefix."""
+    if actual == expected:
+        return True
+    prefix = f"@[[{recipient_uuid}]] "
+    if actual.startswith(prefix) and actual[len(prefix) :] == expected:
+        return True
+    if expected.startswith(prefix) and expected[len(prefix) :] == actual:
+        return True
+    return False
+
+
 class ProductionRehearsalRunner:
     """Executes an unsteered 3-agent autonomous rehearsal over real BAND, Groq, and Docker.
 
@@ -224,12 +259,16 @@ class ProductionRehearsalRunner:
         execution_mode: Literal["real_docker", "unit_test_mocked", "blocked"] = "real_docker",
         keep_workspace: bool = True,
         tpm_limit: int | None = None,
+        pricing_config: PricingConfig | None = None,
+        use_repo_map: bool = False,
+        tool_caps: dict[str, int] | None = None,
         result_repo_dir: Path | None = None,
         base_commit_sha: str | None = None,
         extended_team: ExtendedTeam | None = None,
         max_inbox_size: int = 64,
         sender_rate_limit: int = 20,
         sender_rate_window_seconds: float = 10.0,
+        event_logger: StructuredEventLogger | None = None,
     ) -> None:
         if max_inbox_size < 1 or max_inbox_size > 1024:
             raise ValueError("max_inbox_size must be between 1 and 1024.")
@@ -298,10 +337,17 @@ class ProductionRehearsalRunner:
         self.task_store = TaskStore(self.workspace_root)
         self.repair_store = RepairStore(workspace_root=self.workspace_root)
 
+        effective_pricing = (
+            pricing_config
+            if pricing_config is not None
+            else (GROQ_GPT_OSS_20B_ESTIMATE_PRICING if extended_team else None)
+        )
+        self.use_repo_map = use_repo_map
+        self.tool_caps = dict(tool_caps) if tool_caps is not None else None
         self.room_budget = RunBudgetTracker(
             gateway.config,
             tpm_limit=tpm_limit,
-            pricing_config=GROQ_GPT_OSS_20B_ESTIMATE_PRICING if extended_team else None,
+            pricing_config=effective_pricing,
         )
         self.agent_budgets: dict[AgentRole, RunBudgetTracker] = {
             r: RunBudgetTracker(gateway.config) for r in AgentRole
@@ -309,6 +355,7 @@ class ProductionRehearsalRunner:
         self.max_inbox_size = max_inbox_size
         self.sender_rate_limit = sender_rate_limit
         self.sender_rate_window_seconds = sender_rate_window_seconds
+        self.event_logger = event_logger
         self.dedups: dict[AgentRole, BoundedDeduplicator] = {}
         self.inboxes: dict[AgentRole, asyncio.Queue[InboundBandMessage]] = {
             r: asyncio.Queue(maxsize=max_inbox_size) for r in AgentRole
@@ -371,13 +418,12 @@ class ProductionRehearsalRunner:
         )
 
     def _is_mentioned_for_role(self, event: InboundBandMessage, role: AgentRole) -> bool:
-        agent_id = self.role_to_id[role]
-        agent_name = self.role_to_name[role]
-        if agent_id in event.mentions or agent_name in event.mentions:
-            return True
-        if f"@[[{agent_id}]]" in event.content:
-            return True
-        return bool(re.search(rf"@{re.escape(agent_name)}(?![A-Za-z0-9_-])", event.content))
+        return is_uuid_anchored_mention(
+            event.mentions,
+            event.content,
+            self_agent_id=self.role_to_id[role],
+            self_agent_name=self.role_to_name[role],
+        )
 
     def _allow_sender_rate(self, role: AgentRole, sender_id: str) -> bool:
         now = time.monotonic()
@@ -481,7 +527,11 @@ class ProductionRehearsalRunner:
         )
         recipient_name = self.role_to_name[to_role] if to_role else None
         mention_ids = (self.role_to_id[to_role],) if to_role else ()
-        rendered = render_band_message(envelope, recipient_agent_name=recipient_name)
+        rendered = render_band_message(
+            envelope,
+            recipient_agent_name=recipient_name,
+            recipient_agent_id=mention_ids[0] if mention_ids else None,
+        )
         msg_id = await self.transports[from_role].send_message(
             self.room_id,
             rendered,
@@ -557,7 +607,9 @@ class ProductionRehearsalRunner:
             ):
                 self._rejected_handoffs += 1
                 continue
-            if resolved_content is not None and event.content != resolved_content:
+            if resolved_content is not None and not _matches_expected_content(
+                event.content, resolved_content, self.role_to_id[role]
+            ):
                 self._rejected_handoffs += 1
                 continue
             try:
@@ -618,7 +670,9 @@ class ProductionRehearsalRunner:
                 continue
             if expected_message_id is not None and event.message_id != expected_message_id:
                 continue
-            if expected_content is not None and event.content != expected_content:
+            if expected_content is not None and not _matches_expected_content(
+                event.content, expected_content, self.role_to_id[AgentRole.ATLAS]
+            ):
                 continue
             if self._is_mentioned_for_role(event, AgentRole.ATLAS):
                 return event
@@ -665,7 +719,12 @@ class ProductionRehearsalRunner:
             target.write_text(suite.test_code, encoding="utf-8", newline="\n")
             suite_args.append(f".sentinel_tests/{suite.test_filename}")
 
-        exe = ExecutionTools(self.sandbox_controller, snap_dir)
+        exe_cap = (self.tool_caps or {}).get("pytest")
+        exe = ExecutionTools(
+            self.sandbox_controller,
+            snap_dir,
+            max_output_chars=exe_cap if exe_cap is not None else 16_000,
+        )
         pytest_ok = False
         ruff_ok: bool | None = None
         cleanup_ok = True
@@ -720,9 +779,38 @@ class ProductionRehearsalRunner:
             snap_dir,
         )
 
+    def _log_event(
+        self,
+        *,
+        event: str,
+        level: LogLevel = "INFO",
+        agent_role: AgentRoleLabel = "SYSTEM",
+        status: str | None = None,
+        commit_sha: str | None = None,
+        tokens_total: int | None = None,
+        detail: str | None = None,
+    ) -> None:
+        if self.event_logger is None:
+            return
+        self.event_logger.emit(
+            component="rehearsal",
+            event=event,
+            level=level,
+            agent_role=agent_role,
+            commit_sha=commit_sha,
+            tokens_total=tokens_total,
+            status=status,
+            detail=detail,
+        )
+
     async def execute(self, *, dispatch_operator_message: Any) -> RehearsalRunOutput:
         """Run the full autonomous 3-agent rehearsal end-to-end and write artifacts."""
         deadline = time.monotonic() + self.config.max_run_seconds
+        self._log_event(
+            event="run_started",
+            status=RehearsalState.PREFLIGHT.value,
+            detail=f"room={self.config.room_name} execution_mode={self.execution_mode}",
+        )
         final_state = RehearsalState.PREFLIGHT
         failure_reason: str | None = None
         clean_shutdown = False
@@ -843,26 +931,47 @@ class ProductionRehearsalRunner:
 
             # 5. ATLAS planning (fresh memory, Groq openai/gpt-oss-20b)
             final_state = RehearsalState.PLANNING
+            is_tpm_constrained = self.room_budget._tpm_limit is not None
             planner = AtlasPlanner(
                 self.gateway,
-                max_output_tokens=2048,
+                max_output_tokens=3072 if is_tpm_constrained else 2048,
                 max_tasks=self.config.max_tasks,
                 session_id=f"p9-atlas-{self.config.run_id}",
                 budgets=(self.agent_budgets[AgentRole.ATLAS], self.room_budget),
             )
+            atlas_goal = (
+                build_task_spec_excerpt(
+                    planning_goal,
+                    query_text="scope endpoints auth state persistence Dockerfile RUN.md health",
+                    max_chars=3500,
+                )
+                if is_tpm_constrained
+                else planning_goal
+            )
+            if is_tpm_constrained:
+                await self.room_budget.wait_for_tpm_headroom(7200)
+            repo_map_ctx = (
+                build_repo_map(self.repo_dir, max_chars=4000)
+                if self.use_repo_map and self.repo_dir.is_dir()
+                else None
+            )
             plan, _ = await planner.decompose_goal(
                 plan_id=self.config.run_id,
-                goal=planning_goal,
+                goal=atlas_goal,
+                repo_map=repo_map_ctx,
                 extra_secrets=self.known_secrets,
             )
             if not any(t.owner == AgentRole.FORGE for t in plan.tasks):
+                if is_tpm_constrained:
+                    await self.room_budget.wait_for_tpm_headroom(7200)
                 # One bounded re-plan asking ATLAS to assign implementation work to FORGE.
                 plan, _ = await planner.decompose_goal(
                     plan_id=self.config.run_id,
                     goal=(
-                        planning_goal
+                        atlas_goal
                         + "\n\nIMPORTANT: Every code implementation task MUST have owner='FORGE'."
                     ),
+                    repo_map=repo_map_ctx,
                     extra_secrets=self.known_secrets,
                 )
             # Enforce max_tasks bound cleanly while preserving at least one FORGE task.
@@ -1044,10 +1153,18 @@ class ProductionRehearsalRunner:
                         system_prompt=FORGE_COMPACT_SYSTEM_PROMPT,
                         pin_first_turn=True,
                     )
+                    spec_excerpt = self._sanitize_outbound_text(
+                        build_task_spec_excerpt(
+                            self.config.spec_text,
+                            query_text=f"{task.title} {task.description} "
+                            + " ".join(task.acceptance_criteria),
+                            max_chars=4500,
+                        )
+                    )
                     impl_prompt = (
                         f"Task {task.task_id}: {task.title}\n"
-                        f"Existing files: {existing_list.get('files', [])}\n"
-                        f"Spec:\n{self._sanitize_outbound_text(self.config.spec_text[:1200])}\n"
+                        f"Existing files: {existing_list.get('entries', [])}\n"
+                        f"Spec:\n{spec_excerpt}\n"
                         f"Task details: {self._sanitize_outbound_text(task.description)}\n"
                         f"Acceptance criteria:\n"
                         + "\n".join(
@@ -1059,7 +1176,7 @@ class ProductionRehearsalRunner:
                         session=forge_session,
                         output_type=ForgeFileSubmission,
                         tools=None,
-                        max_output_tokens=2048,
+                        max_output_tokens=4096,
                         extra_secrets=self.known_secrets,
                         budgets=(self.agent_budgets[AgentRole.FORGE], self.room_budget),
                     )
@@ -1086,7 +1203,14 @@ class ProductionRehearsalRunner:
                         system_prompt=FORGE_IMPLEMENT_SYSTEM_PROMPT,
                         pin_first_turn=True,
                     )
-                    spec_excerpt = self._sanitize_outbound_text(self.config.spec_text[:1200])
+                    spec_excerpt = self._sanitize_outbound_text(
+                        build_task_spec_excerpt(
+                            self.config.spec_text,
+                            query_text=f"{task.title} {task.description} "
+                            + " ".join(task.acceptance_criteria),
+                            max_chars=4500,
+                        )
+                    )
                     impl_prompt = (
                         f"Implement Task {task.task_id}: {task.title}\n"
                         f"Spec Context: {spec_excerpt}\n"
@@ -1158,15 +1282,29 @@ class ProductionRehearsalRunner:
                         if checklist
                         else ""
                     )
+                    spec_lower = self.config.spec_text.lower()
+                    ver_profile: Literal["library", "http_service"] = (
+                        "http_service"
+                        if ("http service" in spec_lower or "/health" in spec_lower)
+                        else "library"
+                    )
                     suite, _ = await test_gen.generate_for_task(
                         task=task,
                         public_interface=(
                             "Test ONLY the functionality required by this task's "
                             "description and acceptance criteria (do not assert functions "
                             "assigned to later tasks exist yet).\n"
-                            + self._sanitize_outbound_text(self.config.spec_text[:1200])
+                            + self._sanitize_outbound_text(
+                                build_task_spec_excerpt(
+                                    self.config.spec_text,
+                                    query_text=f"{task.title} {task.description} "
+                                    + " ".join(task.acceptance_criteria),
+                                    max_chars=5500,
+                                )
+                            )
                             + safe_checklist
                         ),
+                        verification_profile=ver_profile,
                         extra_secrets=self.known_secrets,
                     )
                     self.locked_suites[task.task_id] = suite
@@ -1268,7 +1406,8 @@ class ProductionRehearsalRunner:
                     # Defect detected -> bounded autonomous FORGE repair over real BAND
                     self.organic_defects_detected += 1
                     outcome.defects_found += 1
-                    assert combined_report is not None
+                    if combined_report is None:
+                        raise RuntimeError("Missing defect report after verification rejection.")
                     tracker.record_verification(
                         task.task_id,
                         passed=False,
@@ -1338,9 +1477,9 @@ class ProductionRehearsalRunner:
                             f: self._sanitize_outbound_text(
                                 str(ws_rep.read_file(f).get("content", ""))[:4000]
                             )
-                            for f in (ws_rep.list_files().get("files") or [])
+                            for f in (ws_rep.list_files().get("entries") or [])
                             if isinstance(f, str)
-                            and f.endswith(".py")
+                            and f.endswith((".py", "Dockerfile", "RUN.md"))
                             and not is_blocked_relative_path(f)
                         }
                         defect_lines_unique = list(
@@ -1359,10 +1498,17 @@ class ProductionRehearsalRunner:
                             system_prompt=FORGE_COMPACT_SYSTEM_PROMPT,
                             pin_first_turn=True,
                         )
+                        rep_excerpt = self._sanitize_outbound_text(
+                            build_task_spec_excerpt(
+                                self.config.spec_text,
+                                query_text=f"{task.title} {task.description} {defect_summary}",
+                                max_chars=4000,
+                            )
+                        )
                         rep_prompt = (
                             f"Repair Attempt #{attempt_num} for Task {task.task_id}: {task.title}\n"
                             "Original Specification (preserve ALL required functions & types):\n"
-                            f"{self._sanitize_outbound_text(self.config.spec_text[:1200])}\n\n"
+                            f"{rep_excerpt}\n\n"
                             f"Defects reported by SENTINEL:\n{defect_summary}\n"
                             f"Excerpt:\n{tail_excerpt}\n\n"
                             f"Current files:\n{file_blobs}\n\n"
@@ -1387,7 +1533,7 @@ class ProductionRehearsalRunner:
                                     session=rep_session,
                                     output_type=ForgeFileSubmission,
                                     tools=None,
-                                    max_output_tokens=2048,
+                                    max_output_tokens=4096,
                                     extra_secrets=self.known_secrets,
                                     budgets=(
                                         self.agent_budgets[AgentRole.FORGE],
@@ -1398,7 +1544,8 @@ class ProductionRehearsalRunner:
                             except ResponseValidationError:
                                 if rep_try == 1:
                                     raise
-                        assert rep_res is not None
+                        if rep_res is None:
+                            raise RuntimeError("FORGE repair returned no response.")
                         for rel_path, content in rep_res.output.files.items():
                             wr = ws_rep.write_file(rel_path, content)
                             if not wr.get("ok"):
@@ -1425,11 +1572,17 @@ class ProductionRehearsalRunner:
                             summary=rep_summary,
                         )
                     else:
+                        rep_map_ctx = (
+                            build_repo_map(self.repo_dir, max_chars=4000)
+                            if self.use_repo_map and self.repo_dir.is_dir()
+                            else None
+                        )
                         rep_out = await repairer.attempt_repair(
                             task=task,
                             base_commit_sha=candidate_sha,
                             defect_report=combined_report,
                             attempt_number=attempt_num,
+                            repo_map=rep_map_ctx,
                         )
                     if rep_out.no_change or not rep_out.new_commit_sha:
                         repair_run.state = RepairState.STALLED_NO_CHANGE
@@ -1625,6 +1778,14 @@ class ProductionRehearsalRunner:
                 }
             )
         room_snap = self.room_budget.snapshot()
+        self._log_event(
+            event="run_finalized",
+            level="INFO" if final_state == RehearsalState.HANDOVER_READY else "WARNING",
+            status=final_state.value,
+            commit_sha=self._last_commit_sha,
+            tokens_total=room_snap.total_tokens,
+            detail=f"autonomous_clean={autonomous_clean} clean_shutdown={clean_shutdown}",
+        )
         usage = UsageReport(
             run_id=self.config.run_id,
             by_agent=by_agent,

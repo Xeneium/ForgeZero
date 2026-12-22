@@ -20,14 +20,17 @@ from forgezero.agents.team import TeamProvisioner
 from forgezero.band.config import load_band_config
 from forgezero.band.credentials import CredentialStore
 from forgezero.band.transport import BandAgentTransport
+from forgezero.inference.budget import GROQ_GPT_OSS_20B_ESTIMATE_PRICING
 from forgezero.inference.config import GroqInferenceConfig, load_inference_config
 from forgezero.inference.gateway import InferenceGateway
+from forgezero.observability import StructuredEventLogger
 from forgezero.paths import resolve_workspace_path
 from forgezero.rehearsal import ProductionRehearsalRunner, RehearsalConfig, RehearsalState
 from forgezero.rehearsal.extended_team import ExtendedTeam
 from forgezero.sandbox import SandboxController
 from forgezero.sandbox_evidence import verify_current_sandbox
 from forgezero.sandbox_policy import SandboxPolicy
+from forgezero.tools.repo_map import default_tpm_safe_tool_caps
 
 DEFAULT_GENERIC_SPEC = (
     "Build a pure-Python standard-library expense ledger module (`ledger.py`) with:\n"
@@ -267,6 +270,17 @@ async def _run_live(config: RehearsalConfig, args: argparse.Namespace, root: Pat
         finally:
             await aclose_rest_client(hc)
 
+    event_logger: StructuredEventLogger | None = None
+    if args.log_jsonl:
+        event_logger = StructuredEventLogger(
+            run_id=config.run_id,
+            workspace_root=root,
+            extra_secrets=(
+                band_cfg.user_api_key.get_secret_value(),
+                groq_cfg.api_key.get_secret_value(),
+                *(c.api_key.get_secret_value() for c in creds.values()),  # type: ignore[attr-defined]
+            ),
+        )
     try:
         runner = ProductionRehearsalRunner(
             config=config,
@@ -283,10 +297,16 @@ async def _run_live(config: RehearsalConfig, args: argparse.Namespace, root: Pat
             execution_mode="real_docker",
             keep_workspace=args.keep_workspace or args.extended_team,
             tpm_limit=7200,
+            pricing_config=GROQ_GPT_OSS_20B_ESTIMATE_PRICING,
+            use_repo_map=True,
+            tool_caps=default_tpm_safe_tool_caps(),
             extended_team=extended,
+            event_logger=event_logger,
         )
         output = await runner.execute(dispatch_operator_message=dispatch_operator)
     finally:
+        if event_logger is not None:
+            event_logger.close()
         await gateway.aclose()
 
     summary = {
@@ -307,6 +327,8 @@ async def _run_live(config: RehearsalConfig, args: argparse.Namespace, root: Pat
         "clean_shutdown": output.report.clean_shutdown,
         "total_requests": output.usage.total_requests,
         "total_tokens": output.usage.total_tokens,
+        "estimated_list_price_usd": output.usage.estimated_cost_usd,
+        "actual_billed_usd": None,
         "total_elapsed_seconds": output.usage.total_elapsed_seconds,
         "bundle_dir": output.bundle_dir,
         "failure_reason": output.report.failure_reason,
@@ -345,6 +367,11 @@ def main() -> int:
     )
     parser.add_argument("--dotenv", default=".env")
     parser.add_argument("--prefer-dotenv", action="store_true")
+    parser.add_argument(
+        "--log-jsonl",
+        action="store_true",
+        help="Opt-in redacted structured JSONL event logging under .forgezero/logs/.",
+    )
     args = parser.parse_args()
 
     root = Path.cwd().resolve()

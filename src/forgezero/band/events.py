@@ -1,5 +1,6 @@
 """Inbound BAND event validation, mention routing, and bounded deduplication."""
 
+import re
 import sqlite3
 from collections import deque
 from dataclasses import dataclass
@@ -7,6 +8,39 @@ from pathlib import Path
 from typing import Any
 
 from forgezero.band.errors import BandMessageError
+
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+_UUID_MENTION_TOKEN_RE = re.compile(r"@\[\[([0-9a-f-]{8,64})\]\]", re.IGNORECASE)
+
+
+def is_uuid_anchored_mention(
+    mentions: tuple[str, ...],
+    content: str,
+    *,
+    self_agent_id: str,
+    self_agent_name: str,
+) -> bool:
+    """Match self_agent_id strictly when explicit UUID mentions exist; reject other UUIDs."""
+    explicit_uuids: set[str] = set()
+    for m in mentions:
+        if _UUID_RE.fullmatch(m):
+            explicit_uuids.add(m.lower())
+    for token_id in _UUID_MENTION_TOKEN_RE.findall(content):
+        if _UUID_RE.fullmatch(token_id):
+            explicit_uuids.add(token_id.lower())
+
+    self_id_lower = self_agent_id.lower()
+    if explicit_uuids:
+        return self_id_lower in explicit_uuids
+
+    if self_agent_id in mentions or f"@[[{self_agent_id}]]" in content:
+        return True
+    if self_agent_name in mentions:
+        return True
+    return bool(re.search(rf"@{re.escape(self_agent_name)}(?![A-Za-z0-9_-])", content))
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,11 +215,11 @@ def should_respond(
     if msg.sender_id not in allowed_sender_ids:
         return False, "unauthorized_sender"
 
-    is_mentioned = (
-        responder_id in msg.mentions
-        or responder_name in msg.mentions
-        or f"@{responder_name}" in msg.content
-        or f"@[[{responder_id}]]" in msg.content
+    is_mentioned = is_uuid_anchored_mention(
+        msg.mentions,
+        msg.content,
+        self_agent_id=responder_id,
+        self_agent_name=responder_name,
     )
     if not is_mentioned:
         return False, "not_mentioned"

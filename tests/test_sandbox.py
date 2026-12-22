@@ -418,3 +418,65 @@ def test_ruff_cache_dir_placed_after_subcommand(ws_tmp: Path) -> None:
     cmd_custom, _ = ctrl.build_command(task_ws, "ruff", ["check", "--cache-dir=/tmp/c", "."])
     idx_cus = cmd_custom.index("ruff")
     assert cmd_custom[idx_cus : idx_cus + 4] == ["ruff", "check", "--cache-dir=/tmp/c", "."]
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["-c", "evil.ini"],
+        ["--override-ini=addopts=-s"],
+        ["--rootdir=/etc"],
+        ["-p", "no:terminal"],
+        ["--confcutdir=/etc"],
+        ["--basetemp=/tmp/evil"],
+        ["-o", "addopts=--version"],
+        ["--unknown-flag"],
+    ],
+)
+def test_pytest_unsafe_flags_rejected_while_pythonpath_preserved(
+    ws_tmp: Path, bad_args: list[str]
+) -> None:
+    """Untrusted pytest flags fail closed; SentinelVerifier's -o pythonpath=. stays allowed."""
+    task_ws = ws_tmp / "task_pytest"
+    task_ws.mkdir()
+    ctrl = SandboxController(ws_tmp, policy=SandboxPolicy(allow_execution=True))
+
+    with pytest.raises(SandboxPolicyViolationError):
+        ctrl.build_command(task_ws, "pytest", bad_args)
+
+    ok_cmd, _ = ctrl.build_command(
+        task_ws, "pytest", ["-q", "-o", "pythonpath=.", ".sentinel_tests/test_a.py"]
+    )
+    assert "pythonpath=." in ok_cmd
+
+
+def test_security_hardening_ruff_cleanup_mount_and_paths(ws_tmp: Path) -> None:
+    """Block ruff --config, invalid container names, secret mounts, and ADS/device paths."""
+    from forgezero.paths import (
+        WorkspaceBoundaryError,
+        resolve_workspace_path,
+        validate_task_workspace,
+    )
+    from forgezero.sandbox_policy import MountSpec, SandboxConfigError, validate_mount
+
+    task_ws = ws_tmp / "task_sec"
+    task_ws.mkdir()
+    ctrl = SandboxController(ws_tmp, policy=SandboxPolicy(allow_execution=True))
+
+    with pytest.raises(SandboxPolicyViolationError):
+        ctrl.build_command(task_ws, "ruff", ["check", "--config=/etc/ruff.toml", "."])
+    with pytest.raises(SandboxPolicyViolationError):
+        ctrl.build_command(task_ws, "ruff", ["check", "--stdin-filename=evil.py", "."])
+    assert ctrl._cleanup_container("not-a-forgezero-container") is False  # noqa: SLF001
+
+    with pytest.raises(SandboxConfigError):
+        validate_mount(MountSpec(host_path="app.secrets.json", container_path="/m"), str(ws_tmp))
+    with pytest.raises(SandboxConfigError):
+        validate_mount(MountSpec(host_path="id_rsa", container_path="/m"), str(ws_tmp))
+
+    with pytest.raises(WorkspaceBoundaryError):
+        resolve_workspace_path("file.txt:hidden", ws_tmp)
+    bad_dir = ws_tmp / ".ENV"
+    bad_dir.mkdir()
+    with pytest.raises(WorkspaceBoundaryError):
+        validate_task_workspace(bad_dir, ws_tmp)

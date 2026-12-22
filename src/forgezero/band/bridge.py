@@ -59,7 +59,8 @@ class DiagnosticRoomManager:
         )
 
     def _sanitize(self, text: str) -> str:
-        assert self.config.user_api_key is not None
+        if self.config.user_api_key is None:
+            raise RuntimeError("Missing required BAND_USER_API_KEY.")
         return sanitize_band_error(text, secrets=(self.config.user_api_key.get_secret_value(),))
 
     async def ensure_diagnostic_room(
@@ -69,7 +70,8 @@ class DiagnosticRoomManager:
         allow_create: bool = False,
     ) -> str:
         """Find or explicitly create the dedicated diagnostic room and add diagnostic agents."""
-        assert self.config.user_api_key is not None
+        if self.config.user_api_key is None:
+            raise RuntimeError("Missing required BAND_USER_API_KEY.")
         client = self._client_factory(
             self.config.user_api_key.get_secret_value(),
             self.config.rest_url,

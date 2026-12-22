@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -23,8 +23,10 @@ from forgezero.sandbox_policy import (
     _IMAGE_REF_RE,
     SandboxConfigError,
     SandboxPolicy,
+    is_privileged_user,
     validate_policy,
 )
+from forgezero.tools.workspace import is_blocked_relative_path
 
 _SAFE_RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,31}$")
 _EXTERNAL_CDN_RE = re.compile(r"(?:src|href)\s*=\s*[\"']https?://", re.IGNORECASE)
@@ -67,6 +69,223 @@ def _has_candidate_dockerfile(snapshot_dir: Path) -> bool:
     return False
 
 
+_DEFAULT_ALLOWED_BASE_PREFIXES: tuple[str, ...] = (
+    "python:3.13-slim",
+    "python:3.12-slim",
+    "python:3.11-slim",
+    "node:20-slim",
+    "node:22-slim",
+    "golang:1.2",
+    "rust:1.",
+)
+_DANGEROUS_DF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("privileged_flag", re.compile(r"--privileged\b", re.IGNORECASE)),
+    ("network_host_flag", re.compile(r"--network\s*=\s*host\b", re.IGNORECASE)),
+    ("security_insecure_flag", re.compile(r"--security\s*=\s*insecure\b", re.IGNORECASE)),
+    (
+        "build_mount_secret_or_bind",
+        re.compile(r"--mount\s*=\s*[^\s]*type\s*=\s*(?:secret|ssh|bind)\b", re.IGNORECASE),
+    ),
+    (
+        "remote_add_url",
+        re.compile(
+            r"^\s*ADD\s+(?:--[^\s]+\s+)*(?:https?://|git://|ssh://|ftp://|git@)",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+    ),
+    (
+        "add_archive_extract",
+        re.compile(
+            r"^\s*ADD\s+(?:--[^\s]+\s+)*[^\n]*\.(?:tar(?:\.(?:gz|bz2|xz))?|tgz|zip|gz|bz2|xz)\b",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+    ),
+    ("pipe_shell_download", re.compile(r"(?:curl|wget)[^\n|]*\|\s*(?:sh|bash)\b", re.IGNORECASE)),
+    (
+        "copy_secret_file",
+        re.compile(
+            r"^\s*(?:COPY|ADD)\s+[^\n]*(?:\.env\b|\.secret\.json|\.secrets\.json|\.pem\b|\.key\b"
+            r"|credentials\.json|id_rsa|id_ed25519|\.git\b|\.forgezero\b)",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+    ),
+    ("docker_sock_volume", re.compile(r"/var/run/docker\.sock", re.IGNORECASE)),
+    ("etc_shadow_access", re.compile(r"/etc/shadow\b", re.IGNORECASE)),
+)
+_SECRET_NAME_RE = re.compile(
+    r"^[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|ACCESS_KEY)"
+    r"[A-Z0-9_]*$",
+    re.IGNORECASE,
+)
+_DIGEST_RE = re.compile(r"^@sha256:[0-9a-f]{64}$", re.IGNORECASE)
+_IMAGE_SUFFIX_RE = re.compile(r"^(?:-[A-Za-z0-9._-]+)?(?:@sha256:[0-9a-f]{64})?$", re.IGNORECASE)
+_BLOCKED_DF_INSTRUCTIONS = frozenset({"ONBUILD", "SHELL", "HEALTHCHECK"})
+
+
+def _join_dockerfile_instructions(dockerfile_text: str) -> tuple[list[str], list[str]]:
+    """Join backslash continuations and reject unsafe parser directives."""
+    issues: list[str] = []
+    instructions: list[str] = []
+    buf: list[str] = []
+    in_directives = True
+
+    for raw_line in dockerfile_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            if not buf:
+                continue
+            continue
+        if stripped.startswith("#"):
+            if in_directives:
+                m_dir = re.match(r"^#\s*(syntax|escape)\s*=\s*(.+)$", stripped, re.IGNORECASE)
+                if m_dir:
+                    d_name = m_dir.group(1).lower()
+                    d_val = m_dir.group(2).strip()
+                    if d_name == "syntax":
+                        issues.append("custom_syntax_directive_blocked")
+                    elif d_name == "escape" and d_val != "\\":
+                        issues.append("non_backslash_escape_directive")
+            continue
+        in_directives = False
+        if stripped.endswith("\\"):
+            buf.append(stripped[:-1].rstrip())
+        else:
+            buf.append(stripped)
+            instructions.append(" ".join(part for part in buf if part))
+            buf.clear()
+
+    if buf:
+        instructions.append(" ".join(part for part in buf if part))
+    return instructions, issues
+
+
+def _is_allowed_base_image(img: str, allowed_base_prefixes: Sequence[str]) -> bool:
+    img_lower = img.lower()
+    if img_lower == "scratch":
+        return True
+    if img_lower.endswith(":latest"):
+        return False
+    for prefix in allowed_base_prefixes:
+        p_lower = prefix.lower()
+        if img_lower.startswith(p_lower):
+            suffix = img[len(prefix) :]
+            if _IMAGE_SUFFIX_RE.fullmatch(suffix):
+                return True
+    return False
+
+
+class DockerfileAuditResult(BaseModel):
+    """Deterministic static audit verdict for a candidate stage Dockerfile."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    passed: bool
+    base_images: list[str] = Field(default_factory=list)
+    final_user: str | None = None
+    issues: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+def audit_candidate_dockerfile(
+    dockerfile_text: str,
+    *,
+    allowed_base_prefixes: Sequence[str] = _DEFAULT_ALLOWED_BASE_PREFIXES,
+) -> DockerfileAuditResult:
+    """Statically validate a candidate Dockerfile before opt-in offline --pull=false build."""
+    issues: list[str] = []
+    warnings: list[str] = []
+    base_images: list[str] = []
+    stage_aliases: set[str] = set()
+    final_user: str | None = None
+
+    if not dockerfile_text or not dockerfile_text.strip():
+        return DockerfileAuditResult(passed=False, issues=["empty_dockerfile"])
+
+    instructions, directive_issues = _join_dockerfile_instructions(dockerfile_text)
+    issues.extend(directive_issues)
+    joined_text = "\n".join(instructions)
+
+    for label, pat in _DANGEROUS_DF_PATTERNS:
+        if pat.search(joined_text):
+            issues.append(label)
+
+    for inst in instructions:
+        tokens = inst.split()
+        if not tokens:
+            continue
+        op = tokens[0].upper()
+        rest = inst[len(tokens[0]) :].strip()
+
+        if op in _BLOCKED_DF_INSTRUCTIONS:
+            issues.append(f"blocked_instruction:{op.lower()}")
+            continue
+
+        if op == "FROM":
+            img = ""
+            alias = ""
+            toks = rest.split()
+            idx = 0
+            while idx < len(toks) and toks[idx].startswith("--"):
+                if toks[idx].lower().startswith("--platform="):
+                    idx += 1
+                    continue
+                issues.append(f"disallowed_from_flag:{toks[idx]}")
+                idx += 1
+            if idx < len(toks):
+                img = toks[idx]
+                idx += 1
+            if idx + 1 < len(toks) and toks[idx].upper() == "AS":
+                alias = toks[idx + 1].lower()
+            if not img:
+                issues.append("missing_from_image")
+                continue
+            base_images.append(img)
+            img_lower = img.lower()
+            if img_lower != "scratch" and img_lower not in stage_aliases:
+                if not _is_allowed_base_image(img, allowed_base_prefixes):
+                    issues.append(f"disallowed_base_image:{img}")
+                elif "@sha256:" not in img_lower:
+                    warnings.append(f"base_image_not_digest_pinned:{img}")
+            if "@" in img and not re.search(r"@sha256:[0-9a-f]{64}$", img, re.IGNORECASE):
+                issues.append(f"malformed_base_digest:{img}")
+            if alias:
+                stage_aliases.add(alias)
+            # Reset final_user per stage so last stage must explicitly drop root.
+            final_user = None
+        elif op == "USER":
+            final_user = rest.strip()
+        elif op in {"ENV", "ARG"}:
+            for item in rest.split():
+                key_name = item.split("=", 1)[0].strip()
+                if _SECRET_NAME_RE.fullmatch(key_name):
+                    issues.append("secret_env_or_arg")
+                    break
+        elif op in {"COPY", "ADD"}:
+            for tok in rest.split():
+                if tok.lower().startswith("--from="):
+                    src_stage = tok.split("=", 1)[1].strip().lower()
+                    if src_stage not in stage_aliases:
+                        issues.append(f"external_copy_from:{src_stage}")
+            args_only = [t for t in rest.split() if not t.startswith("--")]
+            if args_only and args_only[0] in {".", "./"}:
+                warnings.append("copy_all_build_context")
+
+    if not base_images:
+        issues.append("no_from_instruction")
+    if is_privileged_user(final_user):
+        issues.append("final_stage_runs_as_root_or_unspecified")
+
+    dedup_issues = list(dict.fromkeys(issues))
+    dedup_warnings = list(dict.fromkeys(warnings))
+    return DockerfileAuditResult(
+        passed=not dedup_issues,
+        base_images=base_images,
+        final_user=final_user,
+        issues=dedup_issues,
+        warnings=dedup_warnings,
+    )
+
+
 class ServiceVerificationError(ValueError):
     """Raised when a service probe violates loopback or security boundaries."""
 
@@ -87,9 +306,14 @@ class ServiceProbeSpec(BaseModel):
     @field_validator("url")
     @classmethod
     def _validate_loopback_url(cls, value: str) -> str:
-        parsed = urlparse(value.strip())
+        raw = value.strip()
+        if "\\" in raw or any(ch in raw for ch in ("\x00", "\r", "\n")):
+            raise ValueError("Service probe URL contains invalid characters.")
+        parsed = urlsplit(raw)
         if parsed.scheme != "http":
             raise ValueError("Service probe URL must use 'http://' inside the isolated container.")
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError("Service probe URL must not contain userinfo credentials.")
         host = (parsed.hostname or "").lower()
         if host not in {"127.0.0.1", "localhost"}:
             raise ValueError(
@@ -97,7 +321,7 @@ class ServiceProbeSpec(BaseModel):
             )
         if parsed.port is None or not (1 <= parsed.port <= 65535):
             raise ValueError("Service probe URL must specify an explicit valid port.")
-        return value.strip()
+        return raw
 
 
 class ServiceProbeOutcome(BaseModel):
@@ -177,10 +401,17 @@ def _scan_snapshot_for_build_secrets(snapshot_dir: Path, extra_secrets: tuple[st
                 f"Entry escapes build context directory: {entry.name!r}."
             )
         rel_parts = entry.relative_to(snapshot_dir).parts
+        rel_posix = entry.relative_to(snapshot_dir).as_posix()
         for part in rel_parts:
-            lower = part.lower()
-            if part in _FORBIDDEN_BUILD_FILES or lower == ".env" or lower.startswith(".env."):
+            normalized = part.rstrip(". ").lower()
+            if (
+                normalized in _FORBIDDEN_BUILD_FILES
+                or normalized == ".env"
+                or normalized.startswith(".env.")
+            ):
                 raise ServiceVerificationError(f"Forbidden file in build context: {entry.name!r}.")
+        if is_blocked_relative_path(rel_posix):
+            raise ServiceVerificationError(f"Forbidden path in build context: {entry.name!r}.")
         if entry.is_file():
             lower_name = entry.name.lower()
             if lower_name in _FORBIDDEN_CREDENTIAL_FILENAMES or lower_name.endswith(
@@ -199,6 +430,10 @@ def _scan_snapshot_for_build_secrets(snapshot_dir: Path, extra_secrets: tuple[st
 def _build_probe_python_snippet(probe: ServiceProbeSpec) -> str:
     return (
         "import json, time, urllib.request\n"
+        "class _NoRedirect(urllib.request.HTTPRedirectHandler):\n"
+        "    def redirect_request(self, req, fp, code, msg, headers, newurl):\n"
+        "        return None\n"
+        "_opener = urllib.request.build_opener(_NoRedirect())\n"
         f"url = {probe.url!r}\n"
         f"method = {probe.method!r}\n"
         f"repeat = {probe.repeat!r}\n"
@@ -208,7 +443,7 @@ def _build_probe_python_snippet(probe: ServiceProbeSpec) -> str:
         "for _ in range(repeat):\n"
         "    req = urllib.request.Request(url, method=method)\n"
         "    t0 = time.perf_counter()\n"
-        "    with urllib.request.urlopen(req, timeout=5.0) as resp:\n"
+        "    with _opener.open(req, timeout=5.0) as resp:\n"
         "        data = resp.read(200000)\n"
         "        status = resp.status\n"
         "    times.append((time.perf_counter() - t0) * 1000.0)\n"
@@ -259,9 +494,9 @@ class ServiceContainerVerifier:
         base_image: str | None = None,
         startup_wait_seconds: float = 1.0,
         remove_image: bool = True,
+        allow_audited_dockerfile: bool = False,
     ) -> ServiceVerificationResult:
         """Launch an isolated --network=none service container and execute loopback probes."""
-        del remove_image  # Untrusted image builds are disabled; parameter retained for API compat.
         cleaned_id = run_id.strip().lower()
         if not _SAFE_RUN_ID_RE.fullmatch(cleaned_id):
             raise ServiceVerificationError(f"Invalid run_id {run_id!r}.")
@@ -323,18 +558,74 @@ class ServiceContainerVerifier:
         container_name = f"forgezero-svc-{cleaned_id}-{suffix}"
         image_tag: str | None = None
 
+        built_image_tag: str | None = None
         if _has_candidate_dockerfile(snapshot_dir) and base_image is None:
-            return ServiceVerificationResult(
-                run_id=cleaned_id,
-                status="SECURITY_BLOCKED",
-                approved=False,
-                cleanup_ok=True,
-                error=(
-                    "Untrusted Dockerfile/Containerfile builds are blocked because no verified "
-                    "isolated build worker is configured."
-                ),
+            if not allow_audited_dockerfile:
+                return ServiceVerificationResult(
+                    run_id=cleaned_id,
+                    status="SECURITY_BLOCKED",
+                    approved=False,
+                    cleanup_ok=True,
+                    error=(
+                        "Untrusted Dockerfile/Containerfile builds are blocked because no verified "
+                        "isolated build worker is configured."
+                    ),
+                )
+            df_path = snapshot_dir / "Dockerfile"
+            if not df_path.is_file():
+                return ServiceVerificationResult(
+                    run_id=cleaned_id,
+                    status="SECURITY_BLOCKED",
+                    approved=False,
+                    cleanup_ok=True,
+                    error="Audited build requires a top-level Dockerfile.",
+                )
+            audit = audit_candidate_dockerfile(
+                df_path.read_text(encoding="utf-8", errors="replace")
             )
-        run_image = base_image or self.policy.image
+            if not audit.passed:
+                return ServiceVerificationResult(
+                    run_id=cleaned_id,
+                    status="SECURITY_BLOCKED",
+                    approved=False,
+                    cleanup_ok=True,
+                    error=f"Dockerfile audit failed: {','.join(audit.issues)}"[:400],
+                )
+            image_tag = f"forgezero-svc-{cleaned_id}:{suffix}"
+            build_cmd = [
+                "docker",
+                "build",
+                "--pull=false",
+                "--network=none",
+                "-t",
+                image_tag,
+                str(snapshot_dir.resolve()),
+            ]
+            try:
+                build_proc = self._run_cmd(build_cmd, timeout=120.0)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return ServiceVerificationResult(
+                    run_id=cleaned_id,
+                    status="EXECUTION_UNAVAILABLE",
+                    approved=False,
+                    image_tag=image_tag,
+                    cleanup_ok=True,
+                    error=sanitize_error_message(str(exc), secrets=self._extra_secrets)[:400],
+                )
+            if build_proc.returncode != 0:
+                b_err = build_proc.stderr.decode("utf-8", errors="replace").strip()
+                return ServiceVerificationResult(
+                    run_id=cleaned_id,
+                    status="FAILED",
+                    approved=False,
+                    image_tag=image_tag,
+                    cleanup_ok=True,
+                    error=sanitize_error_message(b_err, secrets=self._extra_secrets)[:600],
+                )
+            built_image_tag = image_tag
+            run_image = image_tag
+        else:
+            run_image = base_image or self.policy.image
 
         docker_run = [
             "docker",
@@ -347,7 +638,7 @@ class ServiceContainerVerifier:
             f"--network={self.policy.network_mode}",
             "--read-only",
             "--tmpfs",
-            f"/tmp:rw,noexec,nosuid,nodev,size={self.policy.tmpfs_size_mb}m",
+            f"/tmp:rw,noexec,nosuid,nodev,size={self.policy.tmpfs_size_mb}m",  # noqa: S108
             "--user",
             self.policy.user,
             f"--cpus={self.policy.cpus}",
@@ -432,9 +723,10 @@ class ServiceContainerVerifier:
                     times = [float(x) for x in payload["times_ms"]]
                     body = str(payload.get("body", ""))
                 except (KeyError, ValueError, json.JSONDecodeError) as exc:
-                    outcomes.append(
-                        ServiceProbeOutcome(url=probe.url, ok=False, error=f"parse_error:{exc}")
-                    )
+                    err_clean = sanitize_error_message(
+                        f"parse_error:{exc}", secrets=self._extra_secrets
+                    )[:240]
+                    outcomes.append(ServiceProbeOutcome(url=probe.url, ok=False, error=err_clean))
                     continue
 
                 min_ms = round(min(times), 3) if times else 0.0
@@ -482,6 +774,11 @@ class ServiceContainerVerifier:
                     cleanup_ok = False
             except (OSError, subprocess.TimeoutExpired):
                 cleanup_ok = False
+            if built_image_tag is not None and remove_image:
+                try:
+                    self._run_cmd(["docker", "rmi", "-f", built_image_tag], timeout=15.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    cleanup_ok = False
 
         all_ok = bool(outcomes) and all(o.ok for o in outcomes) and cleanup_ok
         return ServiceVerificationResult(

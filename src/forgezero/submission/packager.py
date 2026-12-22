@@ -13,6 +13,7 @@ from typing import Literal
 
 from forgezero.agents.mandates import get_role_mandate
 from forgezero.agents.roles import AgentRole
+from forgezero.inference.budget import PricingConfig
 from forgezero.paths import resolve_workspace_path
 from forgezero.rehearsal.artifacts import sha256_file
 from forgezero.sandbox_policy import SandboxPolicy
@@ -82,6 +83,14 @@ def _load_safe_report_summary(workspace_root: Path) -> dict[str, dict[str, objec
         "phase8_live_verify.json",
         "phase9_rehearsal_report.json",
         "phase10_doctor.json",
+        "phase10_band_cleanup.json",
+        "phase10_preflight.json",
+        "phase10_release_manifest.json",
+        "phase12_doctor.json",
+        "phase12_service_smoke.json",
+        "phase12_release_smoke.json",
+        "phase_a_preflight.json",
+        "security_audit.json",
     ):
         fpath = reports_dir / fname
         if not fpath.is_file():
@@ -101,14 +110,67 @@ def _load_safe_report_summary(workspace_root: Path) -> dict[str, dict[str, objec
             "run_id",
             "clean_shutdown",
             "default_allow_execution",
+            "clean_room_status",
+            "reproducible_double_build_match",
+            "total_findings",
         ):
             if key in data:
                 safe[key] = data[key]
         if fname == "phase6_live_verify.json" and isinstance(data.get("live_groq_plan"), dict):
             safe["status"] = data["live_groq_plan"].get("status")
             safe["task_count"] = data["live_groq_plan"].get("task_count")
+        if fname in {"phase10_release_manifest.json", "phase12_release_smoke.json"}:
+            safe["status"] = data.get("clean_room_status")
+        if fname == "phase10_band_cleanup.json":
+            safe["status"] = (
+                "ONLY_3_CANONICAL_REMAIN"
+                if data.get("only_three_canonical_remain")
+                else "CLEANUP_INCOMPLETE"
+            )
+            safe["total_remote_agents"] = data.get("total_remote_agents")
+        if fname == "phase10_preflight.json" and isinstance(data.get("verdicts"), dict):
+            safe["status"] = data["verdicts"].get("phase13_live_rehearsal_readiness")
         summary[fname] = safe
     return summary
+
+
+_IMAGE_SIGNATURES: tuple[tuple[str, bytes, bytes | None], ...] = (
+    (".png", b"\x89PNG\r\n\x1a\n", None),
+    (".jpg", b"\xff\xd8\xff", None),
+    (".jpeg", b"\xff\xd8\xff", None),
+    (".webp", b"RIFF", b"WEBP"),
+)
+_MAX_COVER_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+def _validate_and_copy_cover_image(
+    cover_image_path: Path, bundle_dir: Path, workspace_root: Path
+) -> str:
+    src = resolve_workspace_path(cover_image_path, workspace_root)
+    if not src.is_file():
+        raise SubmissionSecurityError(f"Cover image not found: {cover_image_path}")
+    size = src.stat().st_size
+    if size <= 0 or size > _MAX_COVER_IMAGE_BYTES:
+        raise SubmissionSecurityError(
+            f"Cover image size {size} bytes out of range (1..{_MAX_COVER_IMAGE_BYTES})."
+        )
+    ext = src.suffix.lower()
+    head = src.read_bytes()[:16]
+    matched = False
+    for sig_ext, prefix, sub in _IMAGE_SIGNATURES:
+        if ext == sig_ext and head.startswith(prefix):
+            if sub is None or head[8:12] == sub:
+                matched = True
+                break
+    if not matched:
+        raise SubmissionSecurityError(
+            f"Cover image failed magic-byte validation for extension {ext!r}."
+        )
+    dest_rel = f"assets/forgezero_cover{ext}"
+    dest = resolve_workspace_path(bundle_dir / dest_rel, workspace_root)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dest)
+    return dest_rel
 
 
 def _render_readme(
@@ -117,8 +179,10 @@ def _render_readme(
     report_summary: dict[str, dict[str, object]],
     room_ready: bool,
     stage1_ready: bool,
+    cover_relpath: str | None = None,
 ) -> str:
     p9_state = report_summary.get("phase9_rehearsal_report.json", {}).get("final_state", "NOT_RUN")
+    banner = f"![ForgeZero]({cover_relpath})\n\n" if cover_relpath else ""
     room_note = (
         "Verified BAND Desktop export included."
         if room_ready
@@ -131,6 +195,7 @@ def _render_readme(
     )
     return (
         "# ForgeZero — Autonomous Self-Healing Software Factory\n\n"
+        f"{banner}"
         "> Specify. Build. Verify. Ship.\n\n"
         "ForgeZero is a Python 3.13 multi-agent software factory where three specialized "
         "autonomous agents collaborate over **BAND** (`band-sdk`) using Groq-hosted "
@@ -174,6 +239,7 @@ def _render_factory_md(
     usage_total_requests: int,
     usage_total_tokens: int | None,
     usage_run_type: str,
+    estimated_list_price_usd: float | None = None,
 ) -> str:
     rows = []
     for fname, info in sorted(report_summary.items()):
@@ -182,6 +248,11 @@ def _render_factory_md(
     evidence_table = "\n".join(rows) if rows else "| _(none found)_ | `UNVERIFIED` |"
     tokens_label = (
         str(usage_total_tokens) if usage_total_tokens is not None else "null (incomplete)"
+    )
+    est_label = (
+        f"${estimated_list_price_usd:.6f} (list-rate estimate, not billed invoice)"
+        if estimated_list_price_usd is not None
+        else "null (no pricing config supplied)"
     )
 
     questions_md = "\n".join(f"- {q}" for q in UNRESOLVED_ELIGIBILITY_QUESTIONS)
@@ -215,7 +286,7 @@ def _render_factory_md(
         f"{evidence_table}\n\n"
         f"Aggregated `usage.json` (`run_type: {usage_run_type}`): "
         f"`total_requests={usage_total_requests}`, `total_tokens={tokens_label}`, "
-        "`estimated_cost_usd=null` (no dated pricing sheet stored).\n\n"
+        f"`actual_billed_usd=null`, `estimated_list_price_usd={est_label}`.\n\n"
         "## 4. Honest Limitations & Open Organizer Questions\n\n"
         "- Python path checks do not replace OS-level container isolation.\n"
         "- Windows NTFS directories inherit ACLs rather than enforcing POSIX `0600` mode bits.\n"
@@ -332,8 +403,16 @@ def stage_submission_bundle(
     room_json_path: Path | None = None,
     confirm_desktop_export: bool = False,
     official_stages_dir: Path | None = None,
+    cover_image_path: Path | None = None,
+    harness_label: str = "ForgeZero Python Orchestrator (band-sdk + pydantic-ai)",
+    deadline_utc: str = "2026-12-22T17:00:00Z",
+    pricing_config: PricingConfig | None = None,
+    confirm_pdf_ready: bool = False,
+    confirm_video_url_ready: bool = False,
+    forbidden_agent_ids: Iterable[str] = (),
     forbidden_terms: Iterable[str] = (),
     extra_secrets: tuple[str, ...] = (),
+    allowed_public_handles: Iterable[str] = (),
     mode: str = "stage_bundle",
 ) -> SubmissionReadinessReport:
     """Stage a clean, secret-scrubbed, checksummed submission draft inside *bundle_dir*."""
@@ -349,7 +428,7 @@ def stage_submission_bundle(
     mandate_results: list[MandateAuditResult] = []
     for role in AgentRole:
         mandate = get_role_mandate(role)
-        rendered = render_generic_mandate_file(role, mandate)
+        rendered = render_generic_mandate_file(role, mandate, harness_label=harness_label)
         rel_name = f"mandates/{role.value.lower()}.md"
         _atomic_write_text(target_bundle / rel_name, rendered, root)
         mandate_results.append(
@@ -362,7 +441,11 @@ def stage_submission_bundle(
         paths_to_use = [default_usage] if default_usage.is_file() else []
     else:
         paths_to_use = [p for p in usage_report_paths if p.is_file()]
-    usage_export = aggregate_usage_export(paths_to_use, run_type=usage_run_type)
+    usage_export = aggregate_usage_export(
+        paths_to_use,
+        run_type=usage_run_type,
+        pricing_config=pricing_config,
+    )
     _atomic_write_text(
         target_bundle / "usage.json",
         usage_export.model_dump_json(indent=2) + "\n",
@@ -373,6 +456,7 @@ def stage_submission_bundle(
     room_check = validate_room_json(
         room_json_path,
         confirm_desktop_export=confirm_desktop_export,
+        forbidden_agent_ids=forbidden_agent_ids,
         extra_secrets=extra_secrets,
     )
     if room_check.is_verified_desktop_export and room_json_path is not None:
@@ -407,6 +491,11 @@ def stage_submission_bundle(
             root,
         )
 
+    # Optional cover image (never fabricated!)
+    cover_relpath: str | None = None
+    if cover_image_path is not None:
+        cover_relpath = _validate_and_copy_cover_image(cover_image_path, target_bundle, root)
+
     # Copy root LICENSE if present
     license_src = root / "LICENSE"
     if license_src.is_file():
@@ -421,6 +510,7 @@ def stage_submission_bundle(
             report_summary=report_summary,
             room_ready=room_check.is_verified_desktop_export,
             stage1_ready=stage1_ready,
+            cover_relpath=cover_relpath,
         ),
         root,
     )
@@ -431,6 +521,7 @@ def stage_submission_bundle(
             usage_total_requests=usage_export.total_requests,
             usage_total_tokens=usage_export.total_tokens,
             usage_run_type=usage_run_type,
+            estimated_list_price_usd=usage_export.estimated_list_price_usd,
         ),
         root,
     )
@@ -454,7 +545,9 @@ def stage_submission_bundle(
 
     # 6. Fail-closed secret, forbidden-file & local-path scan before finalizing
     security_findings = scan_directory_for_secrets_and_pii(
-        target_bundle, extra_secrets=extra_secrets
+        target_bundle,
+        extra_secrets=extra_secrets,
+        allowed_public_handles=allowed_public_handles,
     )
     if security_findings:
         raise SubmissionSecurityError(
@@ -474,8 +567,14 @@ def stage_submission_bundle(
         "room_json": room_check.status,
         "official_stages": RequirementStatus.READY if stage1_ready else RequirementStatus.MISSING,
         "security_scan": RequirementStatus.READY,
-        "presentation_pdf": RequirementStatus.MANUAL_REQUIRED,
-        "demo_video_url": RequirementStatus.MANUAL_REQUIRED,
+        "presentation_pdf": (
+            RequirementStatus.READY if confirm_pdf_ready else RequirementStatus.MANUAL_REQUIRED
+        ),
+        "demo_video_url": (
+            RequirementStatus.READY
+            if confirm_video_url_ready
+            else RequirementStatus.MANUAL_REQUIRED
+        ),
         "organizer_eligibility": RequirementStatus.UNVERIFIED,
         "allow_execution_default_false": RequirementStatus.READY
         if allow_exec_default_false
@@ -494,15 +593,20 @@ def stage_submission_bundle(
         )
     if not room_check.is_verified_desktop_export:
         manual_actions.append("Export genuine room.json directly from BAND Desktop.")
-    manual_actions.extend(
-        [
-            "Render PDF presentation (<= 50 MB) from presentation/PRESENTATION_OUTLINE.txt.",
-            "Record and upload demo video (<= 5 min) from demo/DEMO_VIDEO_SCRIPT.txt.",
-            "Review staged bundle manually, push public GitHub repo, and submit official form.",
-        ]
+    if not confirm_pdf_ready:
+        manual_actions.append(
+            "Render PDF presentation (<= 50 MB) from presentation/PRESENTATION_OUTLINE.txt."
+        )
+    if not confirm_video_url_ready:
+        manual_actions.append(
+            "Record and upload demo video (<= 5 min) from demo/DEMO_VIDEO_SCRIPT.txt."
+        )
+    manual_actions.append(
+        "Review staged bundle manually, push public GitHub repo, and submit official form."
     )
 
     readiness = SubmissionReadinessReport(
+        deadline_utc=deadline_utc,
         mode=mode,
         overall_ready_to_submit=False,
         checks=checks,
@@ -510,6 +614,7 @@ def stage_submission_bundle(
         room_export=room_check,
         stages=stages,
         security_findings=[],
+        cover_image_staged=cover_relpath is not None,
         unresolved_eligibility_questions=list(UNRESOLVED_ELIGIBILITY_QUESTIONS),
         manual_actions_remaining=manual_actions,
         copy_spec=copy_spec,
@@ -522,7 +627,11 @@ def stage_submission_bundle(
     )
 
     # Re-scan after readiness JSON write so even metadata stays spotless
-    post_findings = scan_directory_for_secrets_and_pii(target_bundle, extra_secrets=extra_secrets)
+    post_findings = scan_directory_for_secrets_and_pii(
+        target_bundle,
+        extra_secrets=extra_secrets,
+        allowed_public_handles=allowed_public_handles,
+    )
     if post_findings:
         raise SubmissionSecurityError(
             f"Staging blocked after readiness write: {len(post_findings)} finding(s)."
@@ -537,6 +646,7 @@ def verify_submission_bundle(
     *,
     extra_secrets: tuple[str, ...] = (),
     forbidden_terms: Iterable[str] = (),
+    allowed_public_handles: Iterable[str] = (),
 ) -> tuple[bool, list[str]]:
     """Verify CHECKSUMS.sha256 integrity, zero secrets/PII, and passing fair-play mandates."""
     issues: list[str] = []
@@ -577,7 +687,11 @@ def verify_submission_bundle(
         issues.append(f"unlisted:{extra_rel}")
 
     try:
-        sec_findings = scan_directory_for_secrets_and_pii(bundle_dir, extra_secrets=extra_secrets)
+        sec_findings = scan_directory_for_secrets_and_pii(
+            bundle_dir,
+            extra_secrets=extra_secrets,
+            allowed_public_handles=allowed_public_handles,
+        )
     except SubmissionSecurityError as exc:
         issues.append(f"security_error:{exc}")
     else:

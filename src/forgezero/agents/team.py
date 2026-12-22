@@ -113,7 +113,8 @@ class TeamProvisioner:
     ) -> str:
         """Discover or explicitly create the dedicated production room with the 3 agents."""
         validate_band_config(self.band_config, require_user_key=True)
-        assert self.band_config.user_api_key is not None
+        if self.band_config.user_api_key is None:
+            raise BandRoomError("Missing required BAND_USER_API_KEY.")
 
         creds: list[AgentCredentialRecord] = []
         for name in (*(self.specs[role].agent_name for role in AgentRole), *additional_agent_names):

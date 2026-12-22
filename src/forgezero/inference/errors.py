@@ -6,6 +6,8 @@ from collections.abc import Iterable
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z0-9_])gsk_[A-Za-z0-9_-]{8,}"),
     re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}"),
     re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
     re.compile(r"(?<![A-Za-z0-9_])xox[baprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}"),
@@ -16,7 +18,12 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?P<scheme>[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@", re.IGNORECASE),
     re.compile(r"Bearer\s+[A-Za-z0-9._-]+", re.IGNORECASE),
     re.compile(
-        r"(?:api[_-]?key|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passwd)"
+        r"(?P<qprefix>[?&](?:api[_-]?key|token|access_token|key|secret)=)[^&\s'\"]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:api[_-]?key|client[_-]?secret|secret[_-]?key|access_token|refresh_token|"
+        r"auth_token|private[_-]?key|password|passwd)"
         r"\s*[=:]\s*['\"]?[^\s'\",;]{8,}['\"]?",
         re.IGNORECASE,
     ),
@@ -76,6 +83,8 @@ def sanitize_error_message(message: str, secrets: Iterable[str] = ()) -> str:
     for pattern in _SECRET_PATTERNS:
         if "scheme" in pattern.groupindex:
             sanitized = pattern.sub(r"\g<scheme>[REDACTED]@", sanitized)
+        elif "qprefix" in pattern.groupindex:
+            sanitized = pattern.sub(r"\g<qprefix>[REDACTED]", sanitized)
         else:
             sanitized = pattern.sub("[REDACTED]", sanitized)
     return sanitized

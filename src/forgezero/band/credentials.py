@@ -187,7 +187,7 @@ class CredentialStore:
         self.registry_path = self.base_dir / "registry.json"
 
     def _validate_agent_name(self, agent_name: str) -> str:
-        if not _AGENT_SLUG_RE.match(agent_name) or ".." in agent_name:
+        if not _AGENT_SLUG_RE.match(agent_name) or ".." in agent_name or agent_name.endswith("."):
             raise BandRegistrationError(f"Invalid agent name '{agent_name}'.")
         return agent_name
 

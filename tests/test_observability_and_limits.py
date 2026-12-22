@@ -15,6 +15,7 @@ from forgezero.reliability import (
     LimitsViolationError,
     cleanup_orphan_forgezero_containers,
     default_rehearsal_limits,
+    free_tier_limits,
     prune_old_temp_dirs,
     validate_against_rehearsal_config,
     validate_against_sandbox_policy,
@@ -120,3 +121,35 @@ def test_cleanup_helpers_stay_prefix_scoped_and_dry_run_safe(tmp_path: Path) -> 
     assert len(res["candidates"]) == 1  # type: ignore[arg-type]
     with pytest.raises(LimitsViolationError):
         prune_old_temp_dirs(parent, workspace_root=tmp_path, prefix="../", keep_latest=1)
+
+
+def test_free_tier_limits_and_multi_prefix_scrubbed_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ft = free_tier_limits()
+    assert ft.tpm_limit == 7200
+    assert ft.max_run_seconds == 600.0
+    assert ft.max_service_latency_seconds == 1.0
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_must_not_leak_to_docker")
+    seen_envs: list[dict[str, str]] = []
+
+    def fake_runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        seen_envs.append(dict(kwargs.get("env") or {}))  # type: ignore[arg-type]
+        if cmd[:2] == ["docker", "ps"]:
+            filt = cmd[cmd.index("--filter") + 1]
+            if "forgezero-svc-" in filt:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=b"forgezero-svc-demo1\nother-app\n", stderr=b""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"forgezero-sbx-demo2\n", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    res = cleanup_orphan_forgezero_containers(
+        prefixes=("forgezero-sbx-", "forgezero-svc-"),
+        dry_run=True,
+        runner=fake_runner,
+    )
+    assert res["matched"] == ["forgezero-sbx-demo2", "forgezero-svc-demo1"]
+    assert res["removed"] == []
+    assert all("GROQ_API_KEY" not in env for env in seen_envs)

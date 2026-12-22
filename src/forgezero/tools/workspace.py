@@ -9,22 +9,66 @@ from forgezero.paths import (
 )
 
 BLOCKED_PATH_SEGMENTS = frozenset({".git", ".venv", ".pytest_cache", ".ruff_cache", "__pycache__"})
-BLOCKED_FILE_SUFFIXES = (".secret.json", ".pem", ".key")
+BLOCKED_FILE_SUFFIXES = (
+    ".secret.json",
+    ".secrets.json",
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".kdbx",
+    ".dpapi",
+    ".ovpn",
+)
+BLOCKED_EXACT_FILENAMES = frozenset(
+    {"credentials.json", ".netrc", ".pypirc", ".npmrc", "serviceaccountkey.json"}
+)
+BLOCKED_NAME_PREFIXES = ("id_rsa", "id_ed25519", "service-account")
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
 
 
 def is_blocked_relative_path(rel_path: str | Path) -> bool:
-    """Return True if *rel_path* targets credentials, keys, or protected internal dirs."""
-    raw = str(rel_path).replace("\\", "/")
-    if "\x00" in raw:
+    """Return True if *rel_path* targets credentials, keys, Windows traps, or internal dirs."""
+    raw_orig = str(rel_path)
+    if "\x00" in raw_orig or "\r" in raw_orig or "\n" in raw_orig:
         return True
-    parts = [p for p in Path(raw).parts if p not in {".", ""}]
+    if raw_orig.startswith(("\\\\", "//")):
+        return True
+    raw = raw_orig.replace("\\", "/")
+    parts = [p for p in raw.split("/") if p and p != "."]
     for part in parts:
-        lower = part.lower()
-        if part in BLOCKED_PATH_SEGMENTS or lower == ".env" or lower.startswith(".env."):
+        if ":" in part:
+            return True
+        stripped = part.rstrip(". ")
+        lower = stripped.lower()
+        if not lower:
+            continue
+        if (
+            lower in BLOCKED_PATH_SEGMENTS
+            or lower in BLOCKED_EXACT_FILENAMES
+            or lower == ".env"
+            or lower.startswith(".env.")
+            or lower.startswith(BLOCKED_NAME_PREFIXES)
+        ):
+            return True
+        stem = lower.split(".", 1)[0]
+        if stem in _WINDOWS_RESERVED_NAMES:
+            return True
+        if any(lower.endswith(suf) for suf in BLOCKED_FILE_SUFFIXES):
             return True
     if ".forgezero/band" in raw.lower():
         return True
-    lower_raw = raw.lower()
+    lower_raw = raw.rstrip(". ").lower()
     return any(lower_raw.endswith(suf) for suf in BLOCKED_FILE_SUFFIXES)
 
 
@@ -88,6 +132,7 @@ class WorkspaceTools:
         rel_path: str,
         start_line: int = 1,
         max_lines: int = 300,
+        max_read_chars: int | None = None,
     ) -> dict[str, object]:
         """Read UTF-8 text from *rel_path* within bounded line and byte limits."""
         if start_line < 1 or max_lines < 1:
@@ -116,14 +161,22 @@ class WorkspaceTools:
         start_idx = start_line - 1
         end_idx = min(start_idx + max_lines, total_lines)
         slice_lines = lines[start_idx:end_idx] if start_idx < total_lines else []
+        content = "\n".join(slice_lines)
+        char_truncated = False
+        if max_read_chars is not None and len(content) > max_read_chars:
+            omitted = len(content) - max_read_chars
+            marker = f"\n[... truncated {omitted} chars ...]"
+            keep = max(0, max_read_chars - len(marker))
+            content = content[:keep] + marker if keep > 0 else marker[:max_read_chars]
+            char_truncated = True
         return {
             "ok": True,
             "path": target.relative_to(self.task_workspace).as_posix(),
             "start_line": start_line,
             "end_line": start_idx + len(slice_lines) if slice_lines else start_line - 1,
             "total_lines": total_lines,
-            "truncated": end_idx < total_lines,
-            "content": "\n".join(slice_lines),
+            "truncated": (end_idx < total_lines) or char_truncated,
+            "content": content,
         }
 
     def write_file(self, rel_path: str, content: str) -> dict[str, object]:

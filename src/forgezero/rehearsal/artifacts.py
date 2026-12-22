@@ -113,7 +113,7 @@ def scan_directory_for_secrets(
     findings: list[str] = []
     skip_dirs = {".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".venv"}
     for item in sorted(directory.rglob("*")):
-        if not item.is_file():
+        if not item.is_file() or item.is_symlink():
             continue
         if any(part in skip_dirs for part in item.relative_to(directory).parts):
             continue
